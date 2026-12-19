@@ -22,6 +22,9 @@ AUTOTRADER_DEFAULTS = {
     "stop_rule": "or-mid",
     "target": "2R",
     "max_chase_r": 0.25,            # skip if the price ran more than this many R past the entry
+    "entry_buffer_r": 0.05,         # buy limit = live price + this many R (capped at max_chase_r)
+    "entry_timeout_sec": 120,       # cancel an entry that has not filled by then
+    "max_price_age_sec": 60,        # a broker price older than this is not used
     "min_avg_r": 0.0,               # time machine: average R (expectancy) must be ABOVE this
     "require_edge": False,          # also demand P(target first) > P(stop first) (strict at 2R)
     "news_block_tags": ["halt"],

@@ -43,7 +43,16 @@ def trades_from_fills(fills, kinds=None, plans=None, carry=()):
         qty = _f(f.get("qty"))
         px = _f(f.get("price"))
         if f.get("side") == "buy":
-            lots.setdefault(sym, []).append({"id": f.get("id"), "qty": qty, "left": qty, "price": px,
+            # partial fills of one order are one lot: add the shares, average the price
+            oid = f.get("order_id")
+            same = next((l for l in lots.get(sym, []) if oid and l.get("order_id") == oid), None)
+            if same is not None:
+                tot = same["qty"] + qty
+                same["price"] = (same["price"] * same["qty"] + px * qty) / tot
+                same["qty"] = tot
+                same["left"] += qty
+                continue
+            lots.setdefault(sym, []).append({"id": f.get("id"), "order_id": oid, "qty": qty, "left": qty, "price": px,
                                              "time": f.get("transaction_time"), "exits": []})
             continue
         left = qty

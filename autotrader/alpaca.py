@@ -103,11 +103,15 @@ class Alpaca:
             p["after"] = after
         return self._get("/v2/orders", p) or []
 
-    def fills(self, date):
-        """FILL activities for one New York date (YYYY-MM-DD), oldest first."""
+    def fills(self, date=None, after=None):
+        """FILL activities for one New York date (YYYY-MM-DD) or since an ISO time, oldest first."""
         out, token = [], None
-        for _ in range(20):
-            p = {"date": date, "direction": "asc", "page_size": 100}
+        for _ in range(50):
+            p = {"direction": "asc", "page_size": 100}
+            if date:
+                p["date"] = date
+            if after:
+                p["after"] = after
             if token:
                 p["page_token"] = token
             page = self._get("/v2/account/activities/FILL", p) or []
@@ -121,7 +125,20 @@ class Alpaca:
         return self._get("/v2/account/portfolio/history", {"period": period, "timeframe": timeframe})
 
     # ------------------------------------------------------------ orders
-    def submit_bracket(self, symbol, qty, take_profit, stop_loss, client_order_id):
+    def order_by_client_id(self, client_order_id):
+        """-> the order, or None if Alpaca has none with this client_order_id."""
+        try:
+            return self._get("/v2/orders:by_client_order_id", {"client_order_id": client_order_id, "nested": "true"})
+        except AlpacaError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def cancel_order(self, order_id):
+        return self._call("DELETE", self.base + "/v2/orders/%s" % urllib.parse.quote(order_id))
+
+    def submit_bracket(self, symbol, qty, take_profit, stop_loss, client_order_id, limit_price=None):
+        """A day bracket: buy (limit if limit_price, else market) + take-profit + stop-loss."""
         qty = int(qty)
         if qty <= 0:
             raise SafetyError("quantity must be a positive whole number of shares")
@@ -129,17 +146,22 @@ class Alpaca:
             raise SafetyError("no stop-loss: refused")
         if float(stop_loss) >= float(take_profit):
             raise SafetyError("stop-loss %s must be below take-profit %s" % (stop_loss, take_profit))
+        if limit_price is not None and not float(stop_loss) < float(limit_price) < float(take_profit):
+            raise SafetyError("limit %s must sit between the stop %s and the target %s"
+                              % (limit_price, stop_loss, take_profit))
         body = {
             "symbol": symbol.upper(),
             "qty": str(qty),
             "side": "buy",
-            "type": "market",
+            "type": "market" if limit_price is None else "limit",
             "time_in_force": "day",
             "order_class": "bracket",
             "take_profit": {"limit_price": money(take_profit)},
             "stop_loss": {"stop_price": money(stop_loss)},
             "client_order_id": client_order_id,
         }
+        if limit_price is not None:
+            body["limit_price"] = money(limit_price)
         return self._call("POST", self.base + "/v2/orders", body)
 
     def close_position(self, symbol):
@@ -149,10 +171,18 @@ class Alpaca:
         return self._call("DELETE", self.base + "/v2/orders")
 
     def close_all(self):
-        return self._call("DELETE", self.base + "/v2/positions?cancel_orders=true")
+        """-> list of symbols Alpaca did NOT accept to close (the 207 body has a status per symbol)."""
+        res = self._call("DELETE", self.base + "/v2/positions?cancel_orders=true")
+        failed = []
+        for item in res if isinstance(res, list) else []:
+            st = item.get("status")
+            if st is not None and not (200 <= int(st) < 300):
+                failed.append("%s (HTTP %s)" % (item.get("symbol"), st))
+        return failed
 
     # ------------------------------------------------------------ market data
     def latest_price(self, symbol):
+        """-> (price, trade time ISO). IEX only: check the time, a thin stock's last IEX trade can be old."""
         d = self._get("/v2/stocks/%s/trades/latest" % urllib.parse.quote(symbol.upper()), {"feed": "iex"},
                       data_api=True)
         t = (d or {}).get("trade") or {}

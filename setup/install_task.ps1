@@ -5,11 +5,23 @@
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$python = (Get-Command python -ErrorAction SilentlyContinue).Source
-if (-not $python) { $python = (Get-Command py -ErrorAction Stop).Source }
-$bat = Join-Path $root "setup\start.bat"
 
-$action = New-ScheduledTaskAction -Execute $bat -WorkingDirectory $root
+# Find a Python that really runs (not the Microsoft Store alias stub) and remember its full path.
+function Test-Python($cmd, $pre) {
+    try {
+        $out = & $cmd @pre -c "import sys; print(sys.executable)" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out -and (Test-Path $out) -and ($out -notmatch "WindowsApps")) { return $out.Trim() }
+    } catch { }
+    return $null
+}
+$python = $null
+$venv = Join-Path $root ".venv\Scripts\python.exe"
+if (Test-Path $venv) { $python = Test-Python $venv @() }
+if (-not $python -and (Get-Command py -ErrorAction SilentlyContinue)) { $python = Test-Python "py" @("-3") }
+if (-not $python -and (Get-Command python -ErrorAction SilentlyContinue)) { $python = Test-Python "python" @() }
+if (-not $python) { throw "Nie znaleziono działającego Pythona 3. Zainstaluj go z python.org i uruchom skrypt ponownie." }
+
+$action = New-ScheduledTaskAction -Execute $python -Argument "-m autotrader run" -WorkingDirectory $root
 $trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At 14:00
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -DontStopIfGoingOnBatteries `
     -AllowStartIfOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 10) -MultipleInstances IgnoreNew

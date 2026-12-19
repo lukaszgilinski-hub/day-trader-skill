@@ -57,6 +57,11 @@ def trade_chart(replay):
     return candles_svg(replay.get("bars"), levels, marks, label_time=ny_label)
 
 
+def _utc(ts):
+    """'2026-10-19T14:15:03.12Z' -> naive UTC datetime."""
+    return datetime.datetime.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S")
+
+
 def _bar_prefix(ts):
     """fill time -> the 5-minute bar start it belongs to, as Alpaca writes bar times (UTC, ...Z)."""
     try:
@@ -169,14 +174,49 @@ def build_replays(engine, day, trades_today):
     return replays
 
 
+JOURNAL_DAYS = 10   # each report rebuilds this many days: a day whose report never ran is still journaled
+
+
+def _plans(s, days):
+    """symbol -> plan from the state files of these days (later days win)."""
+    plans = {}
+    for d in days:
+        path = os.path.join(s.state_dir, "autotrader-%s.json" % d)
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    ent = json.load(fh).get("entered") or {}
+            except (ValueError, OSError):
+                continue
+            for k, v in ent.items():
+                if isinstance(v, dict) and v.get("plan"):
+                    plans.setdefault(d, {})[k] = v["plan"]
+    return plans
+
+
 def daily_report(engine, day):
     s, a, st = engine.s, engine.a, engine.state
-    fills = a.fills(day)
-    after = clock.ny_to_utc(clock.at(datetime.date.fromisoformat(day), "04:00")).strftime("%Y-%m-%dT%H:%M:%SZ")
+    d0 = datetime.date.fromisoformat(day)
+    days = [(d0 - datetime.timedelta(days=i)).isoformat() for i in range(JOURNAL_DAYS, -1, -1)]
+    after = clock.ny_to_utc(clock.at(d0 - datetime.timedelta(days=JOURNAL_DAYS), "00:00")).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
+    fills = a.fills(after=after)
     kinds = journal.order_kinds(a.orders("all", after=after))
-    plans = {k: (v or {}).get("plan") or {} for k, v in st["entered"].items()}
-    today = journal.trades_from_fills(fills, kinds, plans, carry=st["carry_closed"])
-    all_trades = journal.merge(s.path("trader", "journal.json"), today)
+    by_day = _plans(s, days)
+    trades = []
+    # pair fills per symbol over the whole window; the plan comes from the entry's own day
+    window = journal.trades_from_fills(fills, kinds, {}, carry=())
+    for t in window:
+        d = clock.to_ny(_utc(t["entry_time"])).date().isoformat() if t.get("entry_time") else day
+        plan = (by_day.get(d) or {}).get(t["symbol"]) or {}
+        rps = plan.get("risk_per_share")
+        if t.get("status") != "open" and rps and t.get("qty"):
+            t["r"] = round(t["pnl"] / (float(rps) * t["qty"]), 2)
+        t["stop"], t["target"] = plan.get("stop"), plan.get("target")
+        trades.append(t)
+    today = [t for t in trades if t.get("entry_time") and clock.to_ny(_utc(t["entry_time"])).date() == d0
+             or t.get("exit_time") and clock.to_ny(_utc(t["exit_time"])).date() == d0]
+    all_trades = journal.merge(s.path("trader", "journal.json"), trades)
     try:
         account = a.account()
     except Exception:  # noqa: BLE001

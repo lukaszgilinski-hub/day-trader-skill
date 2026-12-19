@@ -19,6 +19,9 @@ class Decision:
         self.sim = kw.get("sim")
         self.order = kw.get("order")
         self.risk = kw.get("risk")
+        self.price = kw.get("price")
+        self.price_source = kw.get("price_source")
+        self.limit = kw.get("limit")
         self.warnings = kw.get("warnings", [])
 
     def __repr__(self):
@@ -63,8 +66,21 @@ def news_blockers(items, symbol, block_tags, block_items):
     return out
 
 
-def evaluate(symbol, price, runner, settings, now_utc):
-    """-> Decision. price: the live price from the broker right now."""
+class PriceError(Exception):
+    pass
+
+
+def entry_limit(price, entry, rps, max_chase_r, buffer_r):
+    """The buy limit: a little above the live price, never above entry + max_chase_r * R, never below the price."""
+    cap = entry + max_chase_r * rps
+    return round(max(price, min(price + buffer_r * rps, cap)), 2)
+
+
+def evaluate(symbol, get_price, runner, settings, now_utc):
+    """-> Decision.
+
+    get_price(symbol, entry_json) -> (price, source): a FRESH price right now (raise PriceError
+    if there is none). A plain number is accepted too (tests)."""
     a = settings.auto
     cfg = settings.config
     sym = symbol.upper()
@@ -99,6 +115,12 @@ def evaluate(symbol, price, runner, settings, now_utc):
         if blockers:
             return Decision(sym, False, "news: " + "; ".join(blockers[:2]), "news", entry=e)
 
+    # the live price, only now (fresh) and only for a real breakout
+    try:
+        price, psrc = (float(get_price), "fixed") if isinstance(get_price, (int, float)) else get_price(sym, e)
+    except PriceError as err:
+        return Decision(sym, False, "brak świeżej ceny: %s" % err, "price", entry=e)
+
     # 3. exit plan: stop and target before entering
     x = runner.run("exit", ["plan", "--from", "trader/entry.json", "--stop", a["stop_rule"],
                             "--target", a["target"], "--write", "trader/plan.json", "--json"] + conf)
@@ -131,8 +153,12 @@ def evaluate(symbol, price, runner, settings, now_utc):
         return Decision(sym, False, "time machine: P(target) %.0f%% <= P(stop) %.0f%%"
                         % (100 * mc["p_target"], 100 * mc["p_stop"]), "timemachine", entry=e, plan=plan, sim=sim)
 
-    # 6. budget with the live price
-    write_prices(settings.path("trader", "prices.json"), sym, price, now_utc)
+    # 6. budget at the worst price we accept: the limit of the buy order
+    limit = entry_limit(price, entry, rps, a["max_chase_r"], a["entry_buffer_r"])
+    if limit >= target - 0.25 * rps:
+        return Decision(sym, False, "limit %.2f is too close to the target %.2f" % (limit, target), "chase",
+                        entry=e, plan=plan, sim=sim)
+    write_prices(settings.path("trader", "prices.json"), sym, limit, now_utc)
     b = runner.run("budget", ["--write", "trader/orders.json", "--json"] + conf)
     if b.code != 0:
         return Decision(sym, False, b.error, "budget", entry=e, plan=plan, sim=sim)
@@ -151,4 +177,8 @@ def evaluate(symbol, price, runner, settings, now_utc):
     if v.get("verdict") != "PASS":
         return Decision(sym, False, "risk BLOCK: " + "; ".join(v.get("reasons") or ["?"]), "risk",
                         entry=e, plan=plan, sim=sim, order=order, risk=v)
-    return Decision(sym, True, "PASS", "risk", entry=e, plan=plan, sim=sim, order=order, risk=v, warnings=warns)
+    if float(order.get("stop_loss_stop_price") or 0) >= limit:
+        return Decision(sym, False, "stop %s is not below the limit %.2f" % (order.get("stop_loss_stop_price"), limit),
+                        "budget", entry=e, plan=plan, sim=sim, order=order)
+    return Decision(sym, True, "PASS", "risk", entry=e, plan=plan, sim=sim, order=order, risk=v, warnings=warns,
+                    price=price, price_source=psrc, limit=limit)

@@ -56,6 +56,10 @@ def offline_extra(name, args):
 class FakeAlpaca:
     def __init__(self, price=364.5, session=("09:30", "16:00")):
         self.price = price
+        self.price_time = None          # set per tick by the tests: a fresh IEX trade
+        self.by_coid = {}
+        self.cancelled_orders = []
+        self.close_fail = []
         self.session = session
         self.submitted, self.closed_all, self.cancelled, self.closed = [], 0, 0, []
         self.pos = {}
@@ -78,28 +82,40 @@ class FakeAlpaca:
         return ["TSLA"]
 
     def latest_price(self, sym):
-        return self.price, "t"
+        return self.price, self.price_time
 
-    def submit_bracket(self, symbol, qty, take_profit, stop_loss, client_order_id):
+    def submit_bracket(self, symbol, qty, take_profit, stop_loss, client_order_id, limit_price=None):
         if any(o["client_order_id"] == client_order_id for o in self.submitted):
             raise AlpacaError(422, "client_order_id must be unique")
         o = {"id": "o%d" % (len(self.submitted) + 1), "symbol": symbol, "qty": qty, "tp": float(take_profit),
-             "sl": float(stop_loss), "client_order_id": client_order_id}
+             "sl": float(stop_loss), "client_order_id": client_order_id, "limit": limit_price, "status": "new",
+             "legs": [{"id": "tp%d" % (len(self.submitted) + 1), "type": "limit", "status": "held"},
+                      {"id": "sl%d" % (len(self.submitted) + 1), "type": "stop", "status": "held"}]}
         self.submitted.append(o)
+        self.by_coid[client_order_id] = o
         return o
+
+    def order_by_client_id(self, coid):
+        return self.by_coid.get(coid)
+
+    def cancel_order(self, oid):
+        self.cancelled_orders.append(oid)
 
     def cancel_all(self):
         self.cancelled += 1
 
     def close_all(self):
         self.closed_all += 1
+        if self.close_fail:
+            return list(self.close_fail)
         self.pos = {}
+        return []
 
     def close_position(self, sym):
         self.closed.append(sym)
         self.pos.pop(sym, None)
 
-    def fills(self, day):
+    def fills(self, date=None, after=None):
         return self.fill_list
 
     def portfolio_history(self, *a):
@@ -123,6 +139,14 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def day(self, fake, times, e=None):
+        e = e or self.engine(fake)
+        out = []
+        for t in times:
+            fake.price_time = utc(t).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+            out.append(e.tick(utc(t)))
+        return e, out
 
     def engine(self, fake):
         return Engine(self.s, fake, self.runner, self.n, log=self.logs.append, report_fn=report.daily_report)
@@ -243,12 +267,6 @@ class TestPipeline(Base):
 
 
 class TestEngine(Base):
-    def day(self, fake, times):
-        e = self.engine(fake)
-        out = []
-        for t in times:
-            out.append(e.tick(utc(t)))
-        return e, out
 
     def test_full_day(self):
         fake = FakeAlpaca()
@@ -264,12 +282,18 @@ class TestEngine(Base):
             rec = json.load(fh)["orders"][0]
         self.assertEqual((rec["status"], rec["kind"], rec["date"]), ("placed", "entry", DAY))
         # fill appears, then the stop or target closes it
+        self.assertGreater(o["limit"], 364.5)
+        self.assertLess(o["limit"], 364.18 + 0.25 * 5.86 + 0.01)
         fake.pos["TSLA"] = {"qty": str(o["qty"]), "avg_entry_price": "364.50"}
-        e.tick(utc("10:17"))
+        o["status"] = "filled"
+        o["legs"][0]["status"] = "new"
+        self.day(fake, ["10:17"], e)
         self.assertTrue(any("Kupione" in t for t, _ in self.n.sent))
         # same slot again or later scans: no second TSLA order
-        e.tick(utc("10:21"))
+        self.day(fake, ["10:21"], e)
         self.assertEqual(len(fake.submitted), 1)
+        self.assertEqual(fake.cancelled_orders, [])         # filled: nothing cancelled
+        self.assertEqual(fake.closed, [])                   # protected: legs alive
         fake.fill_list = [
             {"id": "f1", "symbol": "TSLA", "side": "buy", "qty": str(o["qty"]), "price": "364.50",
              "transaction_time": "2026-10-19T14:16:05Z", "order_id": "o1"},
@@ -299,8 +323,7 @@ class TestEngine(Base):
         self.day(fake, ["09:00", "10:16"])
         self.assertEqual(len(fake.submitted), 1)
         e2 = self.engine(fake)                       # a fresh process, same day
-        e2.tick(utc("10:21"))
-        e2.tick(utc("10:26"))
+        self.day(fake, ["10:21", "10:26"], e2)
         self.assertEqual(len(fake.submitted), 1)
 
     def test_stop_file_blocks_entries(self):
@@ -337,7 +360,7 @@ class TestEngine(Base):
         fake = FakeAlpaca(session=("09:30", "13:00"))
         e, _ = self.day(fake, ["12:31"])
         self.assertIn("po oknie", e.state["entries_status"])
-        e.tick(utc("12:50"))
+        self.day(fake, ["12:50"], e)
         self.assertEqual(fake.cancelled, 1)
 
     def test_no_session(self):
@@ -350,7 +373,7 @@ class TestEngine(Base):
         fake.pos["NVDA"] = {"qty": "3", "avg_entry_price": "100"}
         e, _ = self.day(fake, ["09:00"])
         self.assertEqual(fake.closed, [])            # before the open: wait
-        e.tick(utc("09:31"))
+        self.day(fake, ["09:31"], e)
         self.assertEqual(fake.closed, ["NVDA"])
         self.assertEqual(e.state["carry_closed"], ["NVDA"])
 
@@ -366,7 +389,119 @@ class TestEngine(Base):
         self.assertTrue(any("Błąd" in t for t, _ in self.n.sent))
 
 
+class TestReviewFixes(Base):
+    def test_stale_price_skips(self):
+        fake = FakeAlpaca()
+        e = self.engine(fake)
+        fake.price_time = utc("10:05").strftime("%Y-%m-%dT%H:%M:%SZ")   # 11 minutes old
+        e.tick(utc("09:00"))
+        e.tick(utc("10:16"))
+        self.assertEqual(fake.submitted, [])
+        self.assertTrue(any(x["step"] == "price" for x in e.state["skipped"]))
+
+    def test_network_error_after_acceptance_is_recovered(self):
+        fake = FakeAlpaca()
+        real = fake.submit_bracket
+
+        def lost_reply(*a, **k):
+            real(*a, **k)
+            raise AlpacaError("network", "timed out")
+        fake.submit_bracket = lost_reply
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        rec = e.state["entered"]["TSLA"]
+        self.assertEqual(rec["order_id"], "o1")
+        self.assertIn("plan", rec)
+        with open(os.path.join(self.tmp, "trader", "state", "broker.json")) as fh:
+            self.assertEqual(len(json.load(fh)["orders"]), 1)
+
+    def test_rejected_order_does_not_use_a_trade(self):
+        fake = FakeAlpaca()
+
+        def reject(*a, **k):
+            raise AlpacaError(422, "asset not tradable")
+        fake.submit_bracket = reject
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        self.assertIn("rejected", e.state["entered"]["TSLA"])
+        self.assertIsNone(e.entries_allowed(clock.to_ny(utc("10:30")), clock.at(datetime.date(2026, 10, 19), "09:30"),
+                                            clock.at(datetime.date(2026, 10, 19), "16:00")))
+
+    def test_flatten_retries_when_alpaca_refuses(self):
+        fake = FakeAlpaca()
+        fake.pos["TSLA"] = {"qty": "8"}
+        fake.close_fail = ["TSLA (HTTP 403)"]
+        e = self.engine(fake)
+        e._load(DAY)["carry_checked"] = True
+        e.state["entered"]["TSLA"] = {"x": 1}
+        self.day(fake, ["15:50"], e)
+        self.assertEqual(fake.closed_all, 1)
+        self.assertTrue(any("odmówiła" in b for t, b in self.n.sent))
+        self.day(fake, ["15:50"], e)                       # same minute: no hammering
+        self.assertEqual(fake.closed_all, 1)
+        fake.close_fail = []
+        self.day(fake, ["15:51"], e)
+        self.assertEqual(fake.closed_all, 2)
+        self.assertEqual(fake.pos, {})
+        self.day(fake, ["15:53"], e)
+        self.assertEqual(fake.closed_all, 2)
+
+    def test_unfilled_entry_is_cancelled(self):
+        fake = FakeAlpaca()
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        self.day(fake, ["10:17"], e)
+        self.assertEqual(fake.cancelled_orders, [])
+        self.day(fake, ["10:19"], e)
+        self.assertEqual(fake.cancelled_orders, ["o1"])
+        self.assertIn("anulowane", e.state["entered"]["TSLA"]["done"])
+
+    def test_position_without_stop_is_closed(self):
+        fake = FakeAlpaca()
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        o = fake.submitted[0]
+        o["status"] = "filled"
+        for leg in o["legs"]:
+            leg["status"] = "canceled"
+        fake.pos["TSLA"] = {"qty": "8", "avg_entry_price": "364.5"}
+        self.day(fake, ["10:17"], e)
+        self.assertEqual(fake.closed, [])                  # grace period
+        self.day(fake, ["10:18"], e)
+        self.assertEqual(fake.closed, ["TSLA"])
+
+    def test_second_instance_refused(self):
+        from autotrader.lock import AlreadyRunning, SingleInstance
+        path = os.path.join(self.tmp, "trader", "state", "x.lock")
+        with SingleInstance(path):
+            with self.assertRaises(AlreadyRunning):
+                with SingleInstance(path):
+                    pass
+        with SingleInstance(path):
+            pass
+
+    def test_report_journals_overnight_trade_as_excluded(self):
+        fake = FakeAlpaca()
+        fake.fill_list = [
+            {"id": "b1", "symbol": "NVDA", "side": "buy", "qty": "3", "price": "100", "order_id": "x",
+             "transaction_time": "2026-10-16T14:00:00Z"},
+            {"id": "s1", "symbol": "NVDA", "side": "sell", "qty": "3", "price": "98", "order_id": "y",
+             "transaction_time": "2026-10-19T13:31:00Z"}]
+        e, _ = self.day(fake, ["16:11"])
+        trades = journal.load(os.path.join(self.tmp, "trader", "journal.json"))
+        self.assertEqual([(t["symbol"], t["status"]) for t in trades], [("NVDA", "excluded")])
+
+
 class TestJournal(unittest.TestCase):
+    def test_partial_fills_are_one_trade(self):
+        fills = [{"id": "b1", "symbol": "X", "side": "buy", "qty": "70", "price": "10", "order_id": "p",
+                  "transaction_time": "2026-10-19T14:00:00Z"},
+                 {"id": "b2", "symbol": "X", "side": "buy", "qty": "50", "price": "10.12", "order_id": "p",
+                  "transaction_time": "2026-10-19T14:00:01Z"},
+                 {"id": "s1", "symbol": "X", "side": "sell", "qty": "120", "price": "9.5", "order_id": "sl",
+                  "transaction_time": "2026-10-19T15:00:00Z"}]
+        t = journal.trades_from_fills(fills, {"sl": "stop"})
+        self.assertEqual(len(t), 1)
+        self.assertEqual(t[0]["qty"], 120)
+        self.assertEqual(t[0]["entry"], 10.05)
+        self.assertEqual(t[0]["exit_reason"], "stop")
+
     def test_fifo_and_overnight(self):
         fills = [{"id": "b1", "symbol": "X", "side": "buy", "qty": "10", "price": "10", "transaction_time": "2026-10-19T14:00:00Z"},
                  {"id": "s1", "symbol": "X", "side": "sell", "qty": "4", "price": "11", "transaction_time": "2026-10-19T15:00:00Z", "order_id": "a"},

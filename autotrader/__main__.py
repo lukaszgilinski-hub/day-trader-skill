@@ -20,6 +20,7 @@ import time
 from . import clock, live, notify, report
 from .alpaca import Alpaca, AlpacaError
 from .engine import Engine
+from .lock import AlreadyRunning, SingleInstance
 from .settings import CONFIG_DEFAULTS, SafetyError, Settings
 from .skills import SkillRunner
 
@@ -119,6 +120,15 @@ def make_engine(root, log, with_live=True):
 
 def cmd_run(root, log):
     try:
+        with SingleInstance(os.path.join(root, "trader", "state", "autotrader.lock")):
+            return _run(root, log)
+    except AlreadyRunning as err:
+        log("Nie startuję: %s." % err)
+        return 2
+
+
+def _run(root, log):
+    try:
         e, page = make_engine(root, log)
     except SafetyError as err:
         log("BŁĄD: %s" % err)
@@ -144,9 +154,14 @@ def cmd_run(root, log):
 
 
 def cmd_tick(root, log):
-    e, _ = make_engine(root, log, with_live=False)
-    log("tick: %s" % e.tick(clock.utcnow()))
-    return 0
+    try:
+        with SingleInstance(os.path.join(root, "trader", "state", "autotrader.lock")):
+            e, _ = make_engine(root, log, with_live=False)
+            log("tick: %s" % e.tick(clock.utcnow()))
+            return 0
+    except AlreadyRunning as err:
+        log("Nie startuję: %s." % err)
+        return 2
 
 
 def cmd_status(root, log):
@@ -170,9 +185,11 @@ def cmd_close_all(root, log):
     s, a, n = build(root, log)
     a.cancel_all()
     pos = a.positions()
-    if pos:
-        a.close_all()
-    log("Zamknięto: %s" % (", ".join(p["symbol"] for p in pos) or "nic nie było otwarte"))
+    failed = a.close_all() if pos else []
+    log("Zamykam: %s" % (", ".join(p["symbol"] for p in pos) or "nic nie było otwarte"))
+    if failed:
+        log("BŁĄD: Alpaca odmówiła zamknięcia: %s. Spróbuj ponownie za chwilę albo w panelu Alpaki." % ", ".join(failed))
+        return 1
     n.send("🔒 Ręczne zamknięcie wszystkiego", [", ".join(p["symbol"] for p in pos) or "brak pozycji"], notify.GREY)
     return 0
 

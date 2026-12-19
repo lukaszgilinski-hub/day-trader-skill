@@ -14,7 +14,8 @@ co 5 min  skan ORB (trader-scanner orb) na watchliście + 100 najaktywniejszych 
           -> trader-timemachine (10 000 symulacji: średnie R musi być dodatnie)
           -> trader-budget (wielkość pozycji wg maks. straty)
           -> trader-risk (PASS albo nic)
-          -> zlecenie bracket w Alpace: kupno + stop-loss + take-profit
+          -> zlecenie bracket w Alpace: kupno z limitem (cena + 0,05R, maks. wejście + 0,25R)
+             + stop-loss + take-profit; niewypełnione po 2 min jest anulowane
 15:50 ET  anuluje zlecenia i zamyka wszystkie pozycje
 16:10 ET  dziennik, raport HTML z odtworzeniem każdego trade'u, podsumowanie na Discordzie
 ```
@@ -30,6 +31,10 @@ automat liczy wszystko w czasie Nowego Jorku, więc sam się dostosuje).
 - Limity z `trader/config.json` sprawdza `trader-risk` przed każdym zleceniem, a automat dodatkowo:
   maks. 1 pozycja naraz, maks. 3 trade'y dziennie, koniec wejść po dziennej stracie 150 $,
   jedno zlecenie na spółkę dziennie (Alpaca odrzuca duplikat `client_order_id`).
+- Cena do decyzji musi być świeża (maks. 60 s): ostatnia transakcja IEX z Alpaki albo bieżąca świeca z Yahoo.
+- Pozycja, której stop i cel zniknęły u brokera, jest zamykana po minucie.
+- Zamykanie przed końcem sesji sprawdza odpowiedź Alpaki i ponawia co minutę, dopóki coś jest otwarte.
+- Tylko jedna kopia automatu naraz (blokada pliku): drugi start kończy się komunikatem.
 - Wyłącznik: `python -m autotrader stop` (albo plik `trader/STOP`). Otwarte pozycje zostają ze stopem i celem.
 - Pozycja zostawiona na noc (laptop był wyłączony o 15:50 ET) jest zamykana przy następnym starcie
   i oznaczana jako **poza statystyką**.
@@ -87,6 +92,9 @@ Limity wspólne ze skillami (`max_loss_per_trade_usd`, `max_daily_loss_usd`, `ma
 | `require_edge` | false | dodatkowo P(cel) > P(stop) |
 | `liquid_top` | 100 | ile najaktywniejszych spółek dodać do skanu |
 | `flatten_minutes_before_close` | 10 | zamknięcie wszystkiego przed końcem sesji |
+| `entry_buffer_r` | 0.05 | limit kupna = cena + tyle R |
+| `entry_timeout_sec` | 120 | anulowanie niewypełnionego wejścia |
+| `max_price_age_sec` | 60 | maks. wiek ceny użytej do decyzji |
 
 ## Testy
 
@@ -96,7 +104,9 @@ python -m unittest discover -s tests
 
 `tests/test_autotrader.py` odgrywa cały dzień 19.10.2026 offline (prawdziwe dane TSLA, atrapa Alpaki):
 wejście, wypełnienie, wyjście na celu, zamknięcie przed końcem, raport, restart w trakcie dnia,
-wyłącznik, limit dziennej straty, skrócona sesja, pozycje z poprzedniego dnia i awarie sieci.
+wyłącznik, limit dziennej straty, skrócona sesja, pozycje z poprzedniego dnia, awarie sieci,
+zgubiona odpowiedź na zlecenie, odmowa zamknięcia, pozycja bez stopu, częściowe wypełnienia,
+stara cena i druga kopia automatu.
 
 ## Przejście na prawdziwe pieniądze
 
