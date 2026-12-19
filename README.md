@@ -1,5 +1,9 @@
 # The Day Trader skill
 
+> **This copy:** the eleven skills live in `.claude/skills/trader-*/`, so Claude Code
+> loads them as project skills for whatever project uses this repository. Upstream:
+> [Jakeschincariol/day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill) (MIT).
+
 11 Claude skills for day trading: scan thousands of charts, track breaking news, time every entry and exit, and replay every outcome before you risk a dollar.
 
 Free, MIT, no signup, no API key. The tools are plain Python that read free
