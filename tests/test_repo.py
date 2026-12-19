@@ -39,8 +39,12 @@ class Repo(unittest.TestCase):
         self.assertEqual(found, sorted(SKILLS))
 
     def test_root_matches_the_reel(self):
-        root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git"))
-        self.assertEqual(root, sorted([".claude", ".claude-plugin", "LICENSE", "README.md", "tests"]))
+        # this copy adds the autotrader project around the skills; local-only files are git-ignored
+        local = {".env", "trader", "reports", ".pytest_cache", "__pycache__"}
+        root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git") and d not in local)
+        self.assertEqual(root, sorted([".claude", ".claude-plugin", "LICENSE", "README.md", "tests",
+                                       "AUTOTRADER.md", "CLAUDE.md", "autotrader", "docs", "setup",
+                                       ".env.example"]))
 
     def test_frontmatter_name_and_description(self):
         for s in SKILLS:

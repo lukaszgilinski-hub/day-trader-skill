@@ -1,6 +1,6 @@
 # Autotrader: automatyczny day trading na koncie papierowym (projekt)
 
-Data: 2026-12-19 · Status: szkic do akceptacji Łukasza (wariant: laptop + awaryjne zamknięcie, wybrany)
+Data: 2026-12-19 · Status: zaakceptowany 2026-12-19. Zmiana Łukasza: bez awaryjnego zamknięcia w chmurze (tylko laptop).
 
 ## Po co
 
@@ -112,3 +112,11 @@ zamknięcie o 15:50 i raport. Istniejące 315 testów dalej przechodzi.
 - Lista „płynnych spółek” do skanu ORB (np. top N wg wolumenu z `daily`).
 - Wygląd raportu HTML i embedów Discorda.
 - Szczegóły ponawiania przy błędach sieci (z backoffem, z alertem po N porażkach).
+
+## Zmiana 2026-12-19: bez chmury
+
+Łukasz zrezygnował z awaryjnego zamknięcia w GitHub Actions (to tylko konto
+papierowe). Zamiast tego: przy starcie automat zamyka każdą pozycję otwartą
+przed dzisiejszą sesją, a dziennik oznacza taki trade jako `excluded`
+(„poza statystyką”: laptop był wyłączony przy zamknięciu). Raport i statystyki
+liczą tylko trade'y `clean`. Sekcje o GitHub Actions powyżej są nieaktualne.

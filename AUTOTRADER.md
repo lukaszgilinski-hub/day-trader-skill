@@ -1,0 +1,107 @@
+# Autotrader: automatyczny day trading na koncie papierowym
+
+Automat sam handluje przebiciami zakresu otwarcia (ORB) na koncie **paper** w Alpace.
+Każdą decyzję podejmują skille `trader-*` z `.claude/skills/`. Automat je tylko
+łączy w łańcuch i wysyła zlecenie, które przeszło wszystkie kontrole.
+
+```
+9:00 ET   skan dzienny (trader-scanner daily) -> watchlista, "Plan dnia" na Discordzie
+co 5 min  skan ORB (trader-scanner orb) na watchliście + 100 najaktywniejszych spółek
+          -> trader-entry (świeże przebicie, maks. 10 min)
+          -> trader-news (odrzuca halt, bankructwo, delisting, korektę sprawozdań)
+          -> trader-exit (stop: środek zakresu, cel: 2R)
+          -> blokada pogoni (cena maks. 0,25R ponad wejście)
+          -> trader-timemachine (10 000 symulacji: średnie R musi być dodatnie)
+          -> trader-budget (wielkość pozycji wg maks. straty)
+          -> trader-risk (PASS albo nic)
+          -> zlecenie bracket w Alpace: kupno + stop-loss + take-profit
+15:50 ET  anuluje zlecenia i zamyka wszystkie pozycje
+16:10 ET  dziennik, raport HTML z odtworzeniem każdego trade'u, podsumowanie na Discordzie
+```
+
+Czas polski: sesja 15:30-22:00 (przez kilka tygodni w marcu i październiku o godzinę wcześniej;
+automat liczy wszystko w czasie Nowego Jorku, więc sam się dostosuje).
+
+## Bezpieczniki
+
+- Tylko konto paper: automat odmawia startu, jeśli adres API nie jest `paper-api.alpaca.markets`,
+  jeśli w configu `"paper"` nie jest `true` albo jeśli klucz wygląda na klucz live (`AK...`).
+- Żadnego zlecenia bez stopu. Stop i cel stoją u brokera od chwili wejścia.
+- Limity z `trader/config.json` sprawdza `trader-risk` przed każdym zleceniem, a automat dodatkowo:
+  maks. 1 pozycja naraz, maks. 3 trade'y dziennie, koniec wejść po dziennej stracie 150 $,
+  jedno zlecenie na spółkę dziennie (Alpaca odrzuca duplikat `client_order_id`).
+- Wyłącznik: `python -m autotrader stop` (albo plik `trader/STOP`). Otwarte pozycje zostają ze stopem i celem.
+- Pozycja zostawiona na noc (laptop był wyłączony o 15:50 ET) jest zamykana przy następnym starcie
+  i oznaczana jako **poza statystyką**.
+
+## Instalacja na laptopie (Windows)
+
+1. Folder i repo:
+   ```
+   cd "C:\Projekty AI"
+   git clone https://github.com/lukaszgilinski-hub/day-trader-skill Day-Trader
+   cd Day-Trader
+   ```
+2. `python -m autotrader init`: tworzy `trader\config.json` (limity) i `.env` (klucze).
+3. Otwórz `.env` w Notatniku i wpisz klucze **paper** z app.alpaca.markets (Paper Trading, API Keys)
+   oraz webhook kanału Discorda. Nie wklejaj ich na czat.
+4. `python -m autotrader check`: sprawdza konto, zegar, dane, Discorda i skille. Ma się skończyć `WSZYSTKO OK`.
+5. `powershell -ExecutionPolicy Bypass -File setup\install_task.ps1`: od teraz automat startuje sam
+   w dni robocze o 14:00 i kończy się po raporcie.
+
+Nie trzeba nic instalować przez pip: wszystko to biblioteka standardowa Pythona 3.8+.
+
+## Na co dzień
+
+| polecenie | co robi |
+| --- | --- |
+| `python -m autotrader run` | handluje dzisiejszą sesję (to samo, co robi Harmonogram) |
+| `python -m autotrader status` | kapitał, pozycje, dzisiejsze wejścia |
+| `python -m autotrader stop` / `resume` | wyłącznik nowych wejść |
+| `python -m autotrader close-all` | zamyka wszystko natychmiast |
+| `python -m autotrader report` | buduje raport dnia od nowa |
+
+Podgląd:
+- **na żywo** w czasie sesji: http://127.0.0.1:8765/ (wykres świecowy z wejściem, stopem i celem,
+  stan automatu i ostatnie decyzje; odświeża się co 30 s, dostępny tylko z laptopa),
+- **w panelu Alpaki** (app.alpaca.markets, także na telefonie),
+- **po sesji**: `reports\RRRR-MM-DD.html` i `reports\latest.html` (odtworzenie każdego trade'u
+  na świecach dnia, statystyki, dziennik, odrzucone kandydatury z powodem),
+- dane do własnej analizy: `trader\journal.csv`, `trader\trades\*.json` (świece, plan, symulacja,
+  wypełnienia), logi w `trader\logs\`.
+
+## Ustawienia (`trader/config.json`)
+
+Limity wspólne ze skillami (`max_loss_per_trade_usd`, `max_daily_loss_usd`, `max_trades_per_day`,
+`no_entries_before`, `no_entries_after`, `budget`...) plus sekcja `"autotrader"`:
+
+| klucz | domyślnie | znaczenie |
+| --- | --- | --- |
+| `enabled` | true | false = brak nowych wejść |
+| `max_open_positions` | 1 | ile pozycji naraz |
+| `target` | "2R" | cel (1R, 1.5R, 2R) |
+| `stop_rule` | "or-mid" | stop: or-mid, or-low, pct:X, atr:K |
+| `max_trigger_age_min` | 10 | jak świeże musi być przebicie |
+| `max_chase_r` | 0.25 | maks. ucieczka ceny ponad wejście (w R) |
+| `min_avg_r` | 0.0 | średnie R z symulacji musi być wyższe |
+| `require_edge` | false | dodatkowo P(cel) > P(stop) |
+| `liquid_top` | 100 | ile najaktywniejszych spółek dodać do skanu |
+| `flatten_minutes_before_close` | 10 | zamknięcie wszystkiego przed końcem sesji |
+
+## Testy
+
+```
+python -m unittest discover -s tests
+```
+
+`tests/test_autotrader.py` odgrywa cały dzień 19.10.2026 offline (prawdziwe dane TSLA, atrapa Alpaki):
+wejście, wypełnienie, wyjście na celu, zamknięcie przed końcem, raport, restart w trakcie dnia,
+wyłącznik, limit dziennej straty, skrócona sesja, pozycje z poprzedniego dnia i awarie sieci.
+
+## Przejście na prawdziwe pieniądze
+
+Celowo niemożliwe bez zmiany kodu. Najpierw minimum miesiąc na papierze i ocena statystyk
+(tylko trade'y „czyste”). Potem osobna decyzja: serwer domowy 24/7 z UPS, osobne klucze live
+poza GitHubem, zatwierdzanie zleceń i mniejsze limity na start.
+
+Nie jest to porada inwestycyjna. Większość day traderów traci pieniądze.
