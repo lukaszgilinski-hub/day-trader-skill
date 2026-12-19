@@ -395,6 +395,12 @@ class Engine:
                     self.log("lookup %s: %s" % (sym, e))
                 continue
             if res:
+                if res.get("status") in ("rejected", "canceled", "expired") and not float(res.get("filled_qty") or 0):
+                    rec["state"] = "rejected"
+                    rec["error"] = "Alpaca: %s" % res.get("status")
+                    st.save()
+                    self._error("zlecenie %s odrzucone" % sym, rec["error"])
+                    continue
                 self._accepted(sym, rec, res, now_utc, (rec.get("client_order_id") or "")[3:13], announce=True)
                 continue
             sub = _parse_utc(rec.get("submitted_utc"))
@@ -452,9 +458,12 @@ class Engine:
             lines.append("Alpaca odmówiła: %s. Ponawiam co minutę do końca sesji." % ", ".join(failed))
         self.n.send("🔒 Koniec sesji: zamykanie pozycji", lines, notify.AMBER if failed else notify.GREY)
 
+    ACTIVE_LEG = ("new", "accepted", "pending_new", "partially_filled", "pending_replace", "accepted_for_bidding")
+
     def guard_orders(self, ny, flat_t, now_utc):
-        """Cancel entries that did not (fully) fill in time; close a position whose stop and target are gone."""
-        st, a = self.state, self.s.auto
+        """Cancel entries that did not fill in time; close a partial fill; close a position whose stop
+        and target are no longer working at the broker."""
+        st = self.state
         self.resolve_orders(now_utc)
         if ny >= flat_t:
             return
@@ -463,47 +472,71 @@ class Engine:
             return
         pos = {p["symbol"]: p for p in self.a.positions()}
         for sym, rec in live.items():
-            o = self.a.order(rec["order_id"])
-            if not o:
-                continue
-            status = o.get("status")
-            sub = _parse_utc(rec.get("submitted_utc"))
-            late = sub is not None and (now_utc - sub).total_seconds() > float(a["entry_timeout_sec"])
-            if status in ("new", "accepted", "pending_new", "partially_filled") and late \
-                    and not rec.get("entry_cancelled"):
+            try:
+                self._guard_one(sym, rec, pos, now_utc)
+            except (AlpacaError, OSError) as e:          # one symbol failing must not skip the others
+                self._error("kontrola zlecenia %s" % sym, e)
+        st.save()
+
+    def _guard_one(self, sym, rec, pos, now_utc):
+        a = self.s.auto
+        o = self.a.order(rec["order_id"])
+        if not o:
+            return
+        status = o.get("status")
+        filled = float(o.get("filled_qty") or 0)
+        sub = _parse_utc(rec.get("submitted_utc"))
+        late = sub is not None and (now_utc - sub).total_seconds() > float(a["entry_timeout_sec"])
+
+        if sym not in pos:
+            if status in ("new", "accepted", "pending_new") and late and not rec.get("entry_cancelled"):
                 self.a.cancel_order(o["id"])
                 rec["entry_cancelled"] = True
-                filled = o.get("filled_qty") or "0"
-                self.n.send("⌛ Anulowane wejście: %s" % sym, [
-                    "Limit %s $ nie wypełnił się w %s s (wypełnione: %s szt.)." % (rec.get("limit"),
-                                                                              a["entry_timeout_sec"], filled)],
-                    notify.GREY)
-                continue
-            if sym not in pos:
-                if status in ("canceled", "expired", "rejected") or (status == "filled" and rec.get("seen_position")):
-                    rec["done"] = status
-                continue
-            rec["seen_position"] = True
-            legs = o.get("legs")
-            if legs is None:
-                if "legs_unknown" not in rec:
-                    rec["legs_unknown"] = True
-                    self.log("order %s has no legs field: protection check skipped" % rec["order_id"])
-                continue
-            active = [l for l in legs if l.get("status") in
-                      ("new", "held", "accepted", "pending_new", "partially_filled", "pending_replace",
-                       "pending_cancel", "accepted_for_bidding", "replaced")]
-            if active:
-                rec.pop("unprotected_since", None)
-                continue
-            since = _parse_utc(rec.get("unprotected_since"))
-            if since is None:
-                rec["unprotected_since"] = _iso(now_utc)
-            elif (now_utc - since).total_seconds() >= 60:
-                self.a.close_position(sym)
-                rec["done"] = "zamknięte: brak stopu u brokera"
-                self._error("pozycja %s bez stopu" % sym, "Stop i cel zniknęły u brokera: zamykam pozycję.")
-        st.save()
+                self.n.send("⌛ Anulowane wejście: %s" % sym, ["Limit %s $ nie wypełnił się w %s s." % (
+                    rec.get("limit"), a["entry_timeout_sec"])], notify.GREY)
+            elif status in ("canceled", "expired", "rejected") or (status == "filled" and rec.get("seen_position")):
+                rec["done"] = status
+            return
+        rec["seen_position"] = True
+
+        # a partial fill: the bracket's legs are only "held", so those shares have no working stop.
+        # Policy: cancel the rest of the entry and close what filled. Rare with small limit orders.
+        if status == "partially_filled" or (status in ("canceled", "expired") and filled > 0):
+            if status == "partially_filled":
+                self.a.cancel_order(o["id"])
+            self.a.close_position(sym)
+            rec["done"] = "częściowe wypełnienie (%g szt.): zamknięte" % filled
+            self.n.send("✂️ Częściowe wypełnienie: %s" % sym, [
+                "Wypełnione %g z %s szt. bez działającego stopu: resztę anulowałem, pozycję zamykam." % (
+                    filled, rec.get("qty"))], notify.AMBER)
+            return
+
+        legs = o.get("legs")
+        if legs is None:
+            if "legs_unknown" not in rec:
+                rec["legs_unknown"] = True
+                self.log("order %s has no legs field: protection check skipped" % rec["order_id"])
+            return
+        working = []
+        for leg in legs:
+            lst = leg.get("status")
+            if lst == "replaced" and leg.get("replaced_by"):
+                try:
+                    lst = (self.a.order(leg["replaced_by"]) or {}).get("status")
+                except (AlpacaError, OSError):
+                    lst = "held"                    # unknown: give it the benefit of the doubt this tick
+            if lst in self.ACTIVE_LEG or (lst == "held" and status == "filled"):
+                working.append(leg)
+        if working:
+            rec.pop("unprotected_since", None)
+            return
+        since = _parse_utc(rec.get("unprotected_since"))
+        if since is None:
+            rec["unprotected_since"] = _iso(now_utc)
+        elif (now_utc - since).total_seconds() >= 60:
+            self.a.close_position(sym)
+            rec["done"] = "zamknięte: brak stopu u brokera"
+            self._error("pozycja %s bez stopu" % sym, "Stop i cel nie działają u brokera: zamykam pozycję.")
 
     def report(self, ny, report_t, day):
         """After the close. If building the report keeps failing, give up 60 minutes later so the

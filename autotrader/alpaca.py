@@ -135,8 +135,13 @@ class Alpaca:
             raise
 
     def order(self, order_id):
-        """One order with its bracket legs (nested=true is documented for this endpoint)."""
-        return self._get("/v2/orders/%s" % urllib.parse.quote(order_id), {"nested": "true"})
+        """One order with its bracket legs (nested=true is documented for this endpoint); None if unknown."""
+        try:
+            return self._get("/v2/orders/%s" % urllib.parse.quote(order_id), {"nested": "true"})
+        except AlpacaError as e:
+            if e.status == 404:
+                return None
+            raise
 
     def cancel_order(self, order_id):
         return self._call("DELETE", self.base + "/v2/orders/%s" % urllib.parse.quote(order_id))

@@ -439,20 +439,62 @@ class TestReviewFixes(Base):
         self.assertEqual(rec["order_id"], "o1")
         self.assertTrue(any("Zlecenie" in t for t, _ in self.n.sent))
 
-    def test_partial_fill_remainder_cancelled(self):
+    def test_partial_fill_is_cancelled_and_closed(self):
         fake = FakeAlpaca()
         e, _ = self.day(fake, ["09:00", "10:16"])
         o = fake.submitted[0]
         o["status"] = "partially_filled"
         o["filled_qty"] = "3"
-        o["legs"][0]["status"] = "new"
         fake.pos["TSLA"] = {"qty": "3", "avg_entry_price": "364.5"}
-        self.day(fake, ["10:19"], e)
+        self.day(fake, ["10:17"], e)
         self.assertEqual(fake.cancelled_orders, ["o1"])
-        self.assertNotIn("done", e.state["entered"]["TSLA"])       # the 3 shares are still watched
-        for leg in o["legs"]:
-            leg["status"] = "canceled"
-        self.day(fake, ["10:20", "10:21"], e)
+        self.assertEqual(fake.closed, ["TSLA"])
+        self.assertIn("częściowe", e.state["entered"]["TSLA"]["done"])
+
+    def test_found_but_rejected_is_not_announced(self):
+        fake = FakeAlpaca()
+        real = fake.submit_bracket
+
+        def lost(*a, **k):
+            o = real(*a, **k)
+            o["status"] = "rejected"
+            raise AlpacaError("network", "timed out")
+        fake.submit_bracket = lost
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        self.assertEqual(e.state["entered"]["TSLA"]["state"], "rejected")
+        self.assertFalse(any("Zlecenie" in t for t, _ in self.n.sent))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "trader", "state", "broker.json")))
+
+    def test_guard_error_on_one_symbol_still_checks_others(self):
+        fake = FakeAlpaca()
+        e = self.engine(fake)
+        e._load(DAY)["carry_checked"] = True
+        e.state["premarket_done"] = True
+        e.state["entered"] = {"AAA": {"order_id": "bad", "client_order_id": "c1", "state": "placed"},
+                              "TSLA": {"order_id": "o9", "client_order_id": "c2", "state": "placed"}}
+        fake.submitted.append({"id": "o9", "status": "filled", "legs": [{"id": "l", "type": "stop", "status": "canceled"}]})
+        real = fake.order
+
+        def order(oid):
+            if oid == "bad":
+                raise AlpacaError(503, "busy")
+            return real(oid)
+        fake.order = order
+        fake.pos["TSLA"] = {"qty": "1"}
+        self.day(fake, ["11:00", "11:01"], e)
+        self.assertEqual(fake.closed, ["TSLA"])
+
+    def test_replaced_leg_follows_the_replacement(self):
+        fake = FakeAlpaca()
+        e = self.engine(fake)
+        e._load(DAY)["carry_checked"] = True
+        e.state["premarket_done"] = True
+        e.state["entered"] = {"TSLA": {"order_id": "o9", "client_order_id": "c2", "state": "placed"}}
+        fake.submitted += [{"id": "o9", "status": "filled",
+                            "legs": [{"id": "l1", "status": "replaced", "replaced_by": "l2"}]},
+                           {"id": "l2", "status": "canceled"}]
+        fake.pos["TSLA"] = {"qty": "1"}
+        self.day(fake, ["11:00", "11:01"], e)
         self.assertEqual(fake.closed, ["TSLA"])
 
     def test_rejected_order_does_not_use_a_trade(self):
