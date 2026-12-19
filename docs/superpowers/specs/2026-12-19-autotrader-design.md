@@ -1,6 +1,6 @@
 # Autotrader: automatyczny day trading na koncie papierowym (projekt)
 
-Data: 2026-12-19 · Status: szkic do akceptacji Łukasza
+Data: 2026-12-19 · Status: szkic do akceptacji Łukasza (wariant: laptop + awaryjne zamknięcie, wybrany)
 
 ## Po co
 
