@@ -98,6 +98,9 @@ class FakeAlpaca:
     def order_by_client_id(self, coid):
         return self.by_coid.get(coid)
 
+    def order(self, oid):
+        return next((o for o in self.submitted if o["id"] == oid), None)
+
     def cancel_order(self, oid):
         self.cancelled_orders.append(oid)
 
@@ -414,6 +417,44 @@ class TestReviewFixes(Base):
         with open(os.path.join(self.tmp, "trader", "state", "broker.json")) as fh:
             self.assertEqual(len(json.load(fh)["orders"]), 1)
 
+    def test_lost_order_found_on_a_later_tick(self):
+        fake = FakeAlpaca()
+        real = fake.submit_bracket
+        hidden = {}
+
+        def lost(*a, **k):
+            o = real(*a, **k)
+            hidden[o["client_order_id"]] = fake.by_coid.pop(o["client_order_id"])   # not visible yet
+            raise AlpacaError("network", "timed out")
+        fake.submit_bracket = lost
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        rec = e.state["entered"]["TSLA"]
+        self.assertEqual(rec["state"], "unknown")
+        self.s.config["max_trades_per_day"] = 1          # an unknown order counts as a trade
+        self.assertIn("limit", e.entries_allowed(clock.to_ny(utc("10:30")), clock.at(datetime.date(2026, 10, 19), "09:30"),
+                                                 clock.at(datetime.date(2026, 10, 19), "16:00")))
+        fake.by_coid.update(hidden)
+        self.day(fake, ["10:17"], e)
+        self.assertEqual(rec["state"], "placed")
+        self.assertEqual(rec["order_id"], "o1")
+        self.assertTrue(any("Zlecenie" in t for t, _ in self.n.sent))
+
+    def test_partial_fill_remainder_cancelled(self):
+        fake = FakeAlpaca()
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        o = fake.submitted[0]
+        o["status"] = "partially_filled"
+        o["filled_qty"] = "3"
+        o["legs"][0]["status"] = "new"
+        fake.pos["TSLA"] = {"qty": "3", "avg_entry_price": "364.5"}
+        self.day(fake, ["10:19"], e)
+        self.assertEqual(fake.cancelled_orders, ["o1"])
+        self.assertNotIn("done", e.state["entered"]["TSLA"])       # the 3 shares are still watched
+        for leg in o["legs"]:
+            leg["status"] = "canceled"
+        self.day(fake, ["10:20", "10:21"], e)
+        self.assertEqual(fake.closed, ["TSLA"])
+
     def test_rejected_order_does_not_use_a_trade(self):
         fake = FakeAlpaca()
 
@@ -421,7 +462,7 @@ class TestReviewFixes(Base):
             raise AlpacaError(422, "asset not tradable")
         fake.submit_bracket = reject
         e, _ = self.day(fake, ["09:00", "10:16"])
-        self.assertIn("rejected", e.state["entered"]["TSLA"])
+        self.assertEqual(e.state["entered"]["TSLA"]["state"], "rejected")
         self.assertIsNone(e.entries_allowed(clock.to_ny(utc("10:30")), clock.at(datetime.date(2026, 10, 19), "09:30"),
                                             clock.at(datetime.date(2026, 10, 19), "16:00")))
 
@@ -451,7 +492,7 @@ class TestReviewFixes(Base):
         self.assertEqual(fake.cancelled_orders, [])
         self.day(fake, ["10:19"], e)
         self.assertEqual(fake.cancelled_orders, ["o1"])
-        self.assertIn("anulowane", e.state["entered"]["TSLA"]["done"])
+        self.assertTrue(e.state["entered"]["TSLA"]["entry_cancelled"])
 
     def test_position_without_stop_is_closed(self):
         fake = FakeAlpaca()
@@ -465,6 +506,17 @@ class TestReviewFixes(Base):
         self.assertEqual(fake.closed, [])                  # grace period
         self.day(fake, ["10:18"], e)
         self.assertEqual(fake.closed, ["TSLA"])
+
+    def test_failing_report_still_ends_the_day(self):
+        fake = FakeAlpaca()
+        e = self.engine(fake)
+
+        def broken(*a):
+            raise OSError("api down")
+        e.report_fn = broken
+        self.assertEqual(self.day(fake, ["16:11"], e)[1], ["running"])
+        self.assertEqual(self.day(fake, ["17:15"], e)[1], ["done"])
+        self.assertEqual(e.state["reported"], "failed")
 
     def test_second_instance_refused(self):
         from autotrader.lock import AlreadyRunning, SingleInstance

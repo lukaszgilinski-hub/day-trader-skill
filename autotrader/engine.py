@@ -95,7 +95,8 @@ class Engine:
             return "przed oknem wejść (%s ET)" % start.strftime("%H:%M")
         if ny > end:
             return "po oknie wejść (%s ET)" % end.strftime("%H:%M")
-        if sum(1 for v in st["entered"].values() if v.get("order_id")) >= int(c["max_trades_per_day"]):
+        if sum(1 for v in st["entered"].values() if v.get("order_id") or v.get("state") in ("sending", "unknown")) \
+                >= int(c["max_trades_per_day"]):
             return "limit %s trade'ów na dziś" % c["max_trades_per_day"]
         return None
 
@@ -252,7 +253,8 @@ class Engine:
 
         positions = self.a.positions()
         open_buys = [o for o in self.a.orders("open") if o.get("side") == "buy"]
-        if len(positions) + len(open_buys) >= int(a["max_open_positions"]):
+        unsure = [k for k, v in st["entered"].items() if v.get("state") in ("sending", "unknown")]
+        if len(positions) + len(open_buys) + len(unsure) >= int(a["max_open_positions"]):
             st["entries_status"] = "pozycja otwarta (maks. %s naraz)" % a["max_open_positions"]
             st.save()
             return
@@ -322,55 +324,85 @@ class Engine:
         st = self.state
         o = d.order
         sym = d.symbol
-        price = d.price
         day = ny.date().isoformat()
         coid = "at-%s-%s" % (day, sym)
         self.s.assert_paper()
-        # mark the attempt first: a crash right after the POST can never lead to a second order
-        st["entered"][sym] = {"pending": True, "at": ny.strftime("%H:%M"), "client_order_id": coid}
-        st.save()
-        try:
-            res = self.a.submit_bracket(sym, int(float(o["qty"])), o["take_profit_limit_price"],
-                                        o["stop_loss_stop_price"], coid, limit_price=d.limit)
-        except AlpacaError as e:
-            # the order may have reached Alpaca anyway (timeout after acceptance, or an earlier run)
-            try:
-                res = self.a.order_by_client_id(coid)
-            except (AlpacaError, OSError) as e2:
-                res = None
-                self._error("nie wiadomo, czy zlecenie %s doszło" % sym,
-                            "%s; sprawdzenie: %s. Sprawdź w panelu Alpaki." % (e, e2))
-                st["entered"][sym] = {"unknown": str(e), "at": ny.strftime("%H:%M"), "client_order_id": coid}
-                st.save()
-                return
-            if not res:
-                st["entered"][sym] = {"rejected": str(e), "at": ny.strftime("%H:%M")}
-                st.save()
-                self._error("zlecenie %s odrzucone" % sym, e)
-                return
         mc = (d.sim or {}).get("mc") or {}
         hist = (d.sim or {}).get("history") or {}
-        rec = {"at": ny.strftime("%H:%M"), "order_id": res.get("id"), "client_order_id": coid,
-               "submitted_utc": _iso(now_utc), "qty": int(float(o["qty"])), "price_at_order": price,
+        # the full record is saved BEFORE the POST: a crash or a lost reply can never lead to a second
+        # order, and a later tick can still find the order by client_order_id (see resolve_orders)
+        rec = {"at": ny.strftime("%H:%M"), "client_order_id": coid, "state": "sending",
+               "submitted_utc": _iso(now_utc), "qty": int(float(o["qty"])), "price_at_order": d.price,
                "price_source": d.price_source, "limit": d.limit,
+               "stop": float(o["stop_loss_stop_price"]), "target": float(o["take_profit_limit_price"]),
                "plan": {k: d.plan.get(k) for k in ("entry", "stop", "target", "risk_per_share", "opening_range",
                                                    "entry_time", "stop_rule", "target_r")},
                "sim": {k: mc.get(k) for k in ("p_target", "p_stop", "p_neither", "avg_R", "median_close")},
-               "history": {k: hist.get(k) for k in ("fired", "target", "stop", "neither")} if hist else None,
+               "history": {k: hist.get(k) for k in ("sessions", "triggered", "target", "stop", "close", "avg_R")}
+               if hist else None, "verdict": (d.sim or {}).get("verdict"),
                "max_loss": (d.risk or {}).get("max_loss"), "warnings": d.warnings}
         st["entered"][sym] = rec
         st.save()
-        self._record_broker(sym, o, rec, now_utc, day)
+        try:
+            res = self.a.submit_bracket(sym, rec["qty"], o["take_profit_limit_price"], o["stop_loss_stop_price"],
+                                        coid, limit_price=d.limit)
+        except AlpacaError as e:
+            if e.status == "network" or (isinstance(e.status, int) and e.status >= 500) or \
+                    (e.status == 422 and "client_order_id" in str(e).lower()):
+                rec["state"] = "unknown"          # may have reached Alpaca: resolve_orders keeps looking
+                rec["error"] = str(e)
+                st.save()
+                self.resolve_orders(now_utc, quiet=True)
+                if not rec.get("order_id"):
+                    self._error("nie wiadomo jeszcze, czy zlecenie %s doszło" % sym,
+                                "%s. Sprawdzam co tick po client_order_id %s." % (e, coid))
+                return
+            rec["state"] = "rejected"             # Alpaca said no: nothing was placed
+            rec["error"] = str(e)
+            st.save()
+            self._error("zlecenie %s odrzucone" % sym, e)
+            return
+        self._accepted(sym, rec, res, now_utc, day, announce=True)
+
+    def _accepted(self, sym, rec, res, now_utc, day, announce):
+        rec["order_id"] = res.get("id")
+        rec["state"] = "placed"
+        self.state.save()
+        self._record_broker(sym, rec, now_utc, day)
+        if not announce:
+            return
+        sim = rec.get("sim") or {}
         self.n.send("🚀 Zlecenie: kupno %s %s szt. (paper)" % (rec["qty"], sym), [
             "Limit kupna %.2f $ (cena %.2f) · Stop %.2f · Cel %.2f" % (
-                d.limit, price, float(o["stop_loss_stop_price"]), float(o["take_profit_limit_price"])),
+                rec["limit"], rec["price_at_order"], rec["stop"], rec["target"]),
             "Maks. strata %s $" % rec["max_loss"],
             "Symulacja: cel %.0f%% · stop %.0f%% · średnio %+.2fR" % (
-                100 * (mc.get("p_target") or 0), 100 * (mc.get("p_stop") or 0), mc.get("avg_R") or 0),
-            "Przebicie %s o %s ET" % ((d.plan.get("opening_range") or {}).get("high"), d.plan.get("entry_time"))],
-            notify.GREEN)
+                100 * (sim.get("p_target") or 0), 100 * (sim.get("p_stop") or 0), sim.get("avg_R") or 0),
+            "Przebicie %s o %s ET" % ((rec["plan"].get("opening_range") or {}).get("high"),
+                                      rec["plan"].get("entry_time"))], notify.GREEN)
 
-    def _record_broker(self, sym, o, rec, now_utc, day):
+    def resolve_orders(self, now_utc, quiet=False):
+        """Records whose POST outcome is unknown ('sending' after a crash, 'unknown' after a lost reply):
+        ask Alpaca by client_order_id until the order shows up, or give up after 10 minutes."""
+        st = self.state
+        for sym, rec in st["entered"].items():
+            if rec.get("order_id") or rec.get("state") not in ("sending", "unknown"):
+                continue
+            try:
+                res = self.a.order_by_client_id(rec["client_order_id"])
+            except (AlpacaError, OSError) as e:
+                if not quiet:
+                    self.log("lookup %s: %s" % (sym, e))
+                continue
+            if res:
+                self._accepted(sym, rec, res, now_utc, (rec.get("client_order_id") or "")[3:13], announce=True)
+                continue
+            sub = _parse_utc(rec.get("submitted_utc"))
+            if sub and (now_utc - sub).total_seconds() > 600:
+                rec["state"] = "not_placed"       # Alpaca never had it
+                st.save()
+
+    def _record_broker(self, sym, rec, now_utc, day):
         """Append to trader/state/broker.json so trader-risk counts today's trades and risk."""
         path = self.s.path("trader", "state", "broker.json")
         doc = {"orders": []}
@@ -421,8 +453,9 @@ class Engine:
         self.n.send("🔒 Koniec sesji: zamykanie pozycji", lines, notify.AMBER if failed else notify.GREY)
 
     def guard_orders(self, ny, flat_t, now_utc):
-        """Cancel entries that did not fill in time; close a position whose stop and target are gone."""
+        """Cancel entries that did not (fully) fill in time; close a position whose stop and target are gone."""
         st, a = self.state, self.s.auto
+        self.resolve_orders(now_utc)
         if ny >= flat_t:
             return
         live = {s: v for s, v in st["entered"].items() if v.get("order_id") and not v.get("done")}
@@ -430,43 +463,63 @@ class Engine:
             return
         pos = {p["symbol"]: p for p in self.a.positions()}
         for sym, rec in live.items():
-            o = self.a.order_by_client_id(rec["client_order_id"])
+            o = self.a.order(rec["order_id"])
             if not o:
                 continue
             status = o.get("status")
             sub = _parse_utc(rec.get("submitted_utc"))
-            if status in ("new", "accepted", "pending_new") and sym not in pos and sub and \
-                    (now_utc - sub).total_seconds() > float(a["entry_timeout_sec"]):
+            late = sub is not None and (now_utc - sub).total_seconds() > float(a["entry_timeout_sec"])
+            if status in ("new", "accepted", "pending_new", "partially_filled") and late \
+                    and not rec.get("entry_cancelled"):
                 self.a.cancel_order(o["id"])
-                rec["done"] = "anulowane (bez wypełnienia w %ss)" % a["entry_timeout_sec"]
-                self.n.send("⌛ Anulowane: %s" % sym, ["Limit %s $ nie wypełnił się w %s s." % (
-                    rec.get("limit"), a["entry_timeout_sec"])], notify.GREY)
-            elif status in ("canceled", "expired", "rejected") and sym not in pos:
-                rec["done"] = status
-            elif sym in pos:
-                legs = o.get("legs") or []
-                active = [l for l in legs if l.get("status") in
-                          ("new", "held", "accepted", "pending_new", "partially_filled", "pending_replace")]
-                if active:
-                    rec.pop("unprotected_since", None)
-                    continue
-                since = _parse_utc(rec.get("unprotected_since"))
-                if since is None:
-                    rec["unprotected_since"] = _iso(now_utc)
-                elif (now_utc - since).total_seconds() >= 60:
-                    self.a.close_position(sym)
-                    rec["done"] = "zamknięte: brak stopu u brokera"
-                    self._error("pozycja %s bez stopu" % sym, "Stop i cel zniknęły u brokera: zamykam pozycję.")
-            elif sym not in pos and status == "filled":
-                rec["done"] = "zamknięta"
+                rec["entry_cancelled"] = True
+                filled = o.get("filled_qty") or "0"
+                self.n.send("⌛ Anulowane wejście: %s" % sym, [
+                    "Limit %s $ nie wypełnił się w %s s (wypełnione: %s szt.)." % (rec.get("limit"),
+                                                                              a["entry_timeout_sec"], filled)],
+                    notify.GREY)
+                continue
+            if sym not in pos:
+                if status in ("canceled", "expired", "rejected") or (status == "filled" and rec.get("seen_position")):
+                    rec["done"] = status
+                continue
+            rec["seen_position"] = True
+            legs = o.get("legs")
+            if legs is None:
+                if "legs_unknown" not in rec:
+                    rec["legs_unknown"] = True
+                    self.log("order %s has no legs field: protection check skipped" % rec["order_id"])
+                continue
+            active = [l for l in legs if l.get("status") in
+                      ("new", "held", "accepted", "pending_new", "partially_filled", "pending_replace",
+                       "pending_cancel", "accepted_for_bidding", "replaced")]
+            if active:
+                rec.pop("unprotected_since", None)
+                continue
+            since = _parse_utc(rec.get("unprotected_since"))
+            if since is None:
+                rec["unprotected_since"] = _iso(now_utc)
+            elif (now_utc - since).total_seconds() >= 60:
+                self.a.close_position(sym)
+                rec["done"] = "zamknięte: brak stopu u brokera"
+                self._error("pozycja %s bez stopu" % sym, "Stop i cel zniknęły u brokera: zamykam pozycję.")
         st.save()
 
     def report(self, ny, report_t, day):
+        """After the close. If building the report keeps failing, give up 60 minutes later so the
+        process still ends (the next day's report rebuilds the journal for the missed days)."""
         st = self.state
         if st["reported"] or ny < report_t:
             return
-        if self.report_fn:
-            self.report_fn(self, day)
+        try:
+            if self.report_fn:
+                self.report_fn(self, day)
+        except Exception:
+            if ny < report_t + datetime.timedelta(minutes=60):
+                raise
+            st["reported"] = "failed"
+            st.save()
+            raise
         st["reported"] = True
         st.save()
 

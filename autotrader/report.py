@@ -115,12 +115,15 @@ def render(day, trades_today, all_trades, account, history, replays, skipped, st
             _cls(t.get("pnl")), _e(_money(t.get("pnl"))), _e(REASON.get(t.get("exit_reason"), t.get("exit_reason") or "")))
         if t.get("status") == "excluded":
             head += ' <span class="tag">poza statystyką</span>'
+        hs = rp.get("history") or {}
+        hist_line = (" · Historia 60 dni: %s wejść, %s cel, %s stop, średnio %sR" % (
+            hs.get("triggered"), hs.get("target"), hs.get("stop"), hs.get("avg_R"))) if hs.get("triggered") else ""
         out.append('<div class="card"><b>%s</b><div class="mut">Plan: wejście %s, stop %s, cel %s (%s) · '
-                   'Symulacja: cel %s%%, stop %s%%, średnio %sR</div>%s</div>' % (
+                   'Symulacja: cel %s%%, stop %s%%, średnio %sR%s</div>%s</div>' % (
                        head, _e(plan.get("entry")), _e(plan.get("stop")), _e(plan.get("target")),
                        _e(plan.get("stop_rule")),
                        _e(round(100 * (sim.get("p_target") or 0))), _e(round(100 * (sim.get("p_stop") or 0))),
-                       _e(sim.get("avg_R")), trade_chart(rp)))
+                       _e(sim.get("avg_R")), _e(hist_line), trade_chart(rp)))
 
     out.append("<h2>Odrzucone kandydatury</h2>")
     if skipped:

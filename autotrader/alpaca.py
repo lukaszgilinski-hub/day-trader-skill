@@ -128,11 +128,15 @@ class Alpaca:
     def order_by_client_id(self, client_order_id):
         """-> the order, or None if Alpaca has none with this client_order_id."""
         try:
-            return self._get("/v2/orders:by_client_order_id", {"client_order_id": client_order_id, "nested": "true"})
+            return self._get("/v2/orders:by_client_order_id", {"client_order_id": client_order_id})
         except AlpacaError as e:
             if e.status == 404:
                 return None
             raise
+
+    def order(self, order_id):
+        """One order with its bracket legs (nested=true is documented for this endpoint)."""
+        return self._get("/v2/orders/%s" % urllib.parse.quote(order_id), {"nested": "true"})
 
     def cancel_order(self, order_id):
         return self._call("DELETE", self.base + "/v2/orders/%s" % urllib.parse.quote(order_id))
