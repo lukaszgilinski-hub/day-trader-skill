@@ -51,8 +51,12 @@ automat liczy wszystko w czasie Nowego Jorku, więc sam się dostosuje).
 3. Otwórz `.env` w Notatniku i wpisz klucze **paper** z app.alpaca.markets (Paper Trading, API Keys)
    oraz webhook kanału Discorda. Nie wklejaj ich na czat.
 4. `python -m autotrader check`: sprawdza konto, zegar, dane, Discorda i skille. Ma się skończyć `WSZYSTKO OK`.
-5. `powershell -ExecutionPolicy Bypass -File setup\install_task.ps1`: od teraz automat startuje sam
-   w dni robocze o 14:00 i kończy się po raporcie.
+5. Start ręczny w wybrany dzień: dwuklik `setup\start.bat` przed 15:30 czasu polskiego (najlepiej ok. 14:55,
+   wtedy zdąży zrobić skan dzienny). Okno zostaw otwarte do ok. 22:10, zamknie się samo po raporcie.
+   W weekend i święta automat od razu kończy pracę.
+6. Opcjonalnie, gdy zechcesz startu automatycznego:
+   `powershell -ExecutionPolicy Bypass -File setup\install_task.ps1` (pon-pt 14:00). Usunięcie:
+   `schtasks /Delete /TN "Day-Trader Autotrader" /F`.
 
 Nie trzeba nic instalować przez pip: wszystko to biblioteka standardowa Pythona 3.8+.
 
