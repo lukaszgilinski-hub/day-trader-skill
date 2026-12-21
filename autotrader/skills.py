@@ -44,17 +44,17 @@ class SkillRunner:
         folder, script = SKILLS[name]
         return os.path.join(self.skills_root, ".claude", "skills", folder, script)
 
-    def run(self, name, args, want_json=True):
+    def run(self, name, args, want_json=True, timeout=None):
         extra = self.extra(name, list(args)) if callable(self.extra) else self.extra.get(name, [])
         cmd = [self.python, self.script(name)] + list(args) + list(extra)
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         try:
-            p = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, timeout=self.timeout,
+            p = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, timeout=timeout or self.timeout,
                                encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:
-            return SkillResult(124, None, "", "%s timed out after %ss" % (name, self.timeout))
+            return SkillResult(124, None, "", "%s timed out after %ss" % (name, timeout or self.timeout))
         data = None
         if want_json and p.stdout.strip():
             try:

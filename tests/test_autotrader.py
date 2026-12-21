@@ -366,6 +366,14 @@ class TestEngine(Base):
         self.day(fake, ["12:50"], e)
         self.assertEqual(fake.cancelled, 1)
 
+    def test_start_during_session_skips_daily_scan(self):
+        fake = FakeAlpaca()
+        e, _ = self.day(fake, ["10:16"])
+        self.assertTrue(e.state["premarket_done"])
+        self.assertEqual(e.state["watchlist"], [])
+        self.assertTrue(any("w trakcie sesji" in t for t, _ in self.n.sent))
+        self.assertEqual(len(fake.submitted), 1)          # still trades the most active stocks
+
     def test_no_session(self):
         fake = FakeAlpaca(session=None)
         e = self.engine(fake)

@@ -117,6 +117,11 @@ class Engine:
         flat_t = close_t - datetime.timedelta(minutes=self.s.auto["flatten_minutes_before_close"])
         report_t = close_t + datetime.timedelta(minutes=self.s.auto["report_after_close_min"])
 
+        if self.live_fn:                     # show "alive" before any slow phase (the daily scan takes minutes)
+            try:
+                self.live_fn(self, ny, now_utc)
+            except Exception as e:  # noqa: BLE001
+                self.log("live page: %s" % e)
         for name, fn in (("carry", lambda: self.carry_over(ny, open_t, flat_t)),
                          ("premarket", lambda: self.premarket(ny, close_t, now_utc)),
                          ("monitor", lambda: self.monitor(ny, open_t, close_t, now_utc)),
@@ -163,16 +168,33 @@ class Engine:
         st, a = self.state, self.s.auto
         if st["premarket_done"] or ny < clock.at(ny.date(), a["premarket_at"]) or ny >= close_t:
             return
+        sess = st["session"]
+        if isinstance(sess, dict) and ny >= clock.at(ny.date(), sess["open"]):
+            # started during the session: no slow whole-market daily scan, trade the most active stocks
+            st["premarket_done"] = True
+            st["entries_status"] = "start w trakcie sesji: skan najaktywniejszych spółek"
+            st.save()
+            self.n.send("📋 Start w trakcie sesji %s (konto paper)" % ny.date().isoformat(), [
+                "Bez skanu dziennego (trwa kilka minut, robi się przed otwarciem).",
+                "Skanuję %d najaktywniejszych spółek co 5 minut." % a["liquid_top"]], notify.BLUE)
+            return
+        st["entries_status"] = "skan dzienny całego rynku (kilka minut)"
+        st.save()
+        if self.live_fn:
+            try:
+                self.live_fn(self, ny, now_utc)
+            except Exception:  # noqa: BLE001
+                pass
         uni = self.s.path("trader", "universe.txt")
         fresh = os.path.exists(uni) and (now_utc.timestamp() - os.path.getmtime(uni)) < 6 * 86400
         if not fresh:
-            r = self.runner.run("scanner", ["universe", "--json"])
+            r = self.runner.run("scanner", ["universe", "--json"], timeout=600)
             if r.code != 0:
                 self._error("lista spółek (universe)", r.error)
         hits = []
         if os.path.exists(uni):
             r = self.runner.run("scanner", ["daily", "--out", "trader/watchlist.json", "--quiet", "--json",
-                                            "--min-price", str(a["min_price"])])
+                                            "--min-price", str(a["min_price"])], timeout=1500)
             if r.code == 0 and isinstance(r.data, dict):
                 hits = r.data.get("hits") or []
             else:
