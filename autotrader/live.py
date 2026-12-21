@@ -61,7 +61,8 @@ class LivePage:
         out = ['<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">'
                '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Day Trader · na żywo</title>'
                '<style>%s</style></head><body><main>' % CSS]
-        out.append('<h1>Na żywo · %s</h1><div class="mut">Polska %s · Nowy Jork %s · odświeża się co 30 s · konto paper</div>'
+        title = self.s.auto.get("name", "Day Trader")
+        out.append('<h1>' + _e(title) + ' · na żywo · %s</h1><div class="mut">Polska %s · Nowy Jork %s · odświeża się co 30 s · konto paper</div>'
                    % (_e(ny.date()), _e(clock.pl(now_utc)), _e(ny.strftime("%H:%M"))))
         pnl = st.get("day_pnl")
         out.append('<div class="tiles">')

@@ -34,6 +34,8 @@ AUTOTRADER_DEFAULTS = {
     "flatten_minutes_before_close": 10,
     "report_after_close_min": 10,
     "loop_sleep_sec": 20,
+    "live_port": 8765,              # a second bot in another folder needs another port (e.g. 8766)
+    "name": "Day Trader",           # shown on Discord and the pages, to tell two bots apart
 }
 
 CONFIG_DEFAULTS = {

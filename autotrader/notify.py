@@ -20,7 +20,8 @@ def _post(url, payload):
 
 
 class Notifier:
-    def __init__(self, webhook="", log=print, post=None):
+    def __init__(self, webhook="", log=print, post=None, name="Day Trader"):
+        self.name = name
         self.webhook = webhook if webhook and _HOOK.match(webhook.strip()) else ""
         self.bad_webhook = bool(webhook) and not self.webhook
         self.log = log
@@ -33,7 +34,7 @@ class Notifier:
         self.sent.append((title, text))
         if not self.webhook:
             return False
-        payload = {"username": "Day Trader (paper)",
+        payload = {"username": "%s (paper)" % self.name,
                    "embeds": [{"title": title[:256], "description": text[:4000], "color": color}]}
         try:
             status = self.post(self.webhook, payload)

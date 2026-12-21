@@ -79,7 +79,7 @@ def render(day, trades_today, all_trades, account, history, replays, skipped, st
     out = ['<!doctype html><html lang="pl"><head><meta charset="utf-8">'
            '<meta name="viewport" content="width=device-width,initial-scale=1">'
            '<title>Day Trader · %s</title><style>%s</style></head><body><main>' % (_e(day), CSS)]
-    out.append('<h1>Day Trader · %s</h1><div class="mut">Konto papierowe Alpaca · automat ORB · '
+    out.append('<h1>' + _e((state or {}).get("bot_name") or "Day Trader") + ' · %s</h1><div class="mut">Konto papierowe Alpaca · automat ORB · '
                'tylko trade\'y „czyste” liczą się do statystyk</div>' % _e(day))
     out.append('<h2>Dziś</h2><div class="tiles">')
     for lab, val, c in (("Wynik dnia", _money(st_day["pnl"]), _cls(st_day["pnl"])),
@@ -229,6 +229,7 @@ def daily_report(engine, day):
     except Exception:  # noqa: BLE001
         history = None
     replays = build_replays(engine, day, today)
+    st["bot_name"] = s.auto.get("name", "Day Trader")
     page = render(day, today, all_trades, account, history, replays, st["skipped"], st)
     os.makedirs(s.reports_dir, exist_ok=True)
     path = os.path.join(s.reports_dir, "%s.html" % day)

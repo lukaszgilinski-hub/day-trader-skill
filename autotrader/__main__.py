@@ -52,7 +52,7 @@ def build(root, log):
     s = Settings.load(root)
     s.assert_paper()
     a = Alpaca(s.key, s.secret, s.base_url)
-    n = notify.Notifier(s.webhook, log=log)
+    n = notify.Notifier(s.webhook, log=log, name=s.auto.get("name", "Day Trader"))
     return s, a, n
 
 
@@ -113,7 +113,7 @@ def cmd_check(root, log):
 
 def make_engine(root, log, with_live=True):
     s, a, n = build(root, log)
-    page = live.LivePage(s) if with_live else None
+    page = live.LivePage(s, port=int(s.auto.get("live_port", live.PORT))) if with_live else None
     e = Engine(s, a, SkillRunner(root), n, log=log, report_fn=report.daily_report, live_fn=page)
     return e, page
 
