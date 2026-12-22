@@ -1,0 +1,47 @@
+n,rule,symbol,practice_t,exam_t,verdict,reason
+1,sma50,BTC-USD,-7.31,-2.45,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+2,sma50,ETH-USD,-4.74,-1.49,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+3,sma50,SOL-USD,-3.31,-1.62,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+4,sma50,SPY,0.77,-0.68,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+5,sma50,QQQ,0.52,-0.37,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+6,sma50,GLD,1.57,0.21,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+7,sma50_24h,BTC-USD,-3.73,-0.54,REJECTED,"Roan's text: buy when the price crosses above its 50-hour average, sell 24 hours later (trend)"
+8,sma50_24h,ETH-USD,-2.16,-2.57,REJECTED,"Roan's text: buy when the price crosses above its 50-hour average, sell 24 hours later (trend)"
+9,sma50_24h,SOL-USD,-2.52,0.39,REJECTED,"Roan's text: buy when the price crosses above its 50-hour average, sell 24 hours later (trend)"
+10,sma50_24h,SPY,-0.52,-0.63,REJECTED,"Roan's text: buy when the price crosses above its 50-hour average, sell 24 hours later (trend)"
+11,sma50_24h,QQQ,-0.77,0.58,REJECTED,"Roan's text: buy when the price crosses above its 50-hour average, sell 24 hours later (trend)"
+12,sma50_24h,GLD,0.86,-0.25,REJECTED,"Roan's text: buy when the price crosses above its 50-hour average, sell 24 hours later (trend)"
+13,mom30d,BTC-USD,-2.02,0.00,REJECTED,hold while the price is higher than 720 bars ago (slow reaction to news)
+14,mom30d,ETH-USD,0.73,0.00,REJECTED,hold while the price is higher than 720 bars ago (slow reaction to news)
+15,mom30d,SOL-USD,-1.35,0.00,REJECTED,hold while the price is higher than 720 bars ago (slow reaction to news)
+16,mom30d,SPY,1.04,-1.40,REJECTED,hold while the price is higher than 720 bars ago (slow reaction to news)
+17,mom30d,QQQ,0.70,0.00,REJECTED,hold while the price is higher than 720 bars ago (slow reaction to news)
+18,mom30d,GLD,2.04,-1.06,REJECTED,hold while the price is higher than 720 bars ago (slow reaction to news)
+19,snap24h,BTC-USD,-0.49,-1.96,REJECTED,"buy after an unusually sharp 24-bar fall, hold 24 bars (forced sellers)"
+20,snap24h,ETH-USD,-0.19,-0.29,REJECTED,"buy after an unusually sharp 24-bar fall, hold 24 bars (forced sellers)"
+21,snap24h,SOL-USD,-0.20,-1.10,REJECTED,"buy after an unusually sharp 24-bar fall, hold 24 bars (forced sellers)"
+22,snap24h,SPY,1.44,0.37,REJECTED,"buy after an unusually sharp 24-bar fall, hold 24 bars (forced sellers)"
+23,snap24h,QQQ,1.40,-0.24,REJECTED,"buy after an unusually sharp 24-bar fall, hold 24 bars (forced sellers)"
+24,snap24h,GLD,1.55,-0.96,REJECTED,"buy after an unusually sharp 24-bar fall, hold 24 bars (forced sellers)"
+25,mom12m,BTC-USD,3.75,0.00,REJECTED,"hold while the price is higher than a year ago (Moskowitz, Ooi & Pedersen 2012)"
+26,mom12m,ETH-USD,2.14,0.00,REJECTED,"hold while the price is higher than a year ago (Moskowitz, Ooi & Pedersen 2012)"
+27,mom12m,SPY,4.25,-0.23,REJECTED,"hold while the price is higher than a year ago (Moskowitz, Ooi & Pedersen 2012)"
+28,mom12m,QQQ,2.65,-0.03,REJECTED,"hold while the price is higher than a year ago (Moskowitz, Ooi & Pedersen 2012)"
+29,mom12m,GLD,2.20,-0.54,REJECTED,"hold while the price is higher than a year ago (Moskowitz, Ooi & Pedersen 2012)"
+30,mom12m,TLT,0.90,0.00,REJECTED,"hold while the price is higher than a year ago (Moskowitz, Ooi & Pedersen 2012)"
+31,sma200d,BTC-USD,3.84,-0.95,REJECTED,hold while the price is above its 200-day average (trend)
+32,sma200d,ETH-USD,2.52,-0.48,REJECTED,hold while the price is above its 200-day average (trend)
+33,sma200d,SPY,4.20,-0.91,REJECTED,hold while the price is above its 200-day average (trend)
+34,sma200d,QQQ,2.73,-1.15,REJECTED,hold while the price is above its 200-day average (trend)
+35,sma200d,GLD,2.70,0.00,REJECTED,hold while the price is above its 200-day average (trend)
+36,sma200d,TLT,0.27,-1.06,REJECTED,hold while the price is above its 200-day average (trend)
+37,snap5d,BTC-USD,0.53,-0.64,REJECTED,"buy after an unusually sharp 5-day fall, hold 5 days (forced sellers)"
+38,snap5d,ETH-USD,-0.74,-0.76,REJECTED,"buy after an unusually sharp 5-day fall, hold 5 days (forced sellers)"
+39,snap5d,SPY,1.78,0.47,REJECTED,"buy after an unusually sharp 5-day fall, hold 5 days (forced sellers)"
+40,snap5d,QQQ,2.37,1.10,REJECTED,"buy after an unusually sharp 5-day fall, hold 5 days (forced sellers)"
+41,snap5d,GLD,1.67,0.64,REJECTED,"buy after an unusually sharp 5-day fall, hold 5 days (forced sellers)"
+42,snap5d,TLT,1.06,0.75,REJECTED,"buy after an unusually sharp 5-day fall, hold 5 days (forced sellers)"
+43,sma50+stop,BTC-USD,-7.31,-2.45,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+44,sma50+stop,ETH-USD,-4.74,-1.49,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+45,sma50+stop,SOL-USD,-3.31,-1.62,REJECTED,Roan's code: hold while the price is above its 50-hour average (trend)
+,funding,,,,NOT MEASURED,step aside when crypto funding is extreme: no funding data source reachable here
