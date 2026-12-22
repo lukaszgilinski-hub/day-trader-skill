@@ -1,0 +1,7 @@
+# local only: keys, limits, journal, state and reports never go to this public repo
+.env
+trader/
+reports/
+__pycache__/
+*.pyc
+.pytest_cache/

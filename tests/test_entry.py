@@ -350,7 +350,11 @@ class Network(unittest.TestCase):
 
     def test_still_busy_is_one_plain_error(self):
         self.answers(429, 429, 429, 429)
-        code, out, err = run(["check", "TSLA", "--now", "2026-10-19 10:15"])
+        # a recent Wednesday (Yahoo only keeps ~60 days of 5-minute bars, so a fixed date ages out)
+        d = datetime.date.today() - datetime.timedelta(days=1)
+        while d.weekday() != 2:
+            d -= datetime.timedelta(days=1)
+        code, out, err = run(["check", "TSLA", "--now", "%s 10:15" % d.isoformat()])
         self.assertEqual(code, 1)
         self.assertIn("HTTP 429", err)
         self.assertNotIn("Traceback", err)
