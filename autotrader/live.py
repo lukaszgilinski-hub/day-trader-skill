@@ -25,6 +25,7 @@ class LivePage:
         self.s = settings
         self.port = port
         self._bars = {}          # symbol -> (fetched_at, bars)
+        self._loading = set()
         self.server = None
 
     def start(self):
@@ -42,22 +43,29 @@ class LivePage:
             self.server.shutdown()
 
     def bars_for(self, engine, sym, ny, now_utc):
+        """The candles known so far. New ones load in the background, so a slow data API can never hold
+        up the trading loop; they show up on the next refresh."""
         got = self._bars.get(sym)
-        if got and (now_utc - got[0]).total_seconds() < 55:
-            return got[1]
+        if (not got or (now_utc - got[0]).total_seconds() >= 55) and sym not in self._loading:
+            self._loading.add(sym)
+            threading.Thread(target=self._load, args=(engine, sym, ny, now_utc), daemon=True).start()
+        return got[1] if got else []
+
+    def _load(self, engine, sym, ny, now_utc):
+        got = self._bars.get(sym)
         start = clock.ny_to_utc(clock.at(ny.date(), "09:30")).strftime("%Y-%m-%dT%H:%M:%SZ")
         try:
             bars = engine.a.bars(sym, start, now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
         except Exception:  # noqa: BLE001
             bars = got[1] if got else []
         self._bars[sym] = (now_utc, bars)
-        return bars
+        self._loading.discard(sym)
 
     def __call__(self, engine, ny, now_utc):
         st = engine.state
         pos = st.get("known_positions") or {}
         traded = [k for k, v in st["entered"].items() if v.get("order_id")]
-        focus = next(iter(pos), None) or (traded[-1] if traded else None)
+        shown = list(pos) or traded[-1:]             # every open position, else the last trade
         out = ['<!doctype html><html lang="pl"><head><meta charset="utf-8"><meta http-equiv="refresh" content="30">'
                '<meta name="viewport" content="width=device-width,initial-scale=1"><title>Day Trader · na żywo</title>'
                '<style>%s</style></head><body><main>' % CSS]
@@ -72,7 +80,7 @@ class LivePage:
                          ("Stan", st.get("halted") or st.get("entries_status") or "czeka")):
             out.append('<div class="tile"><span class="mut">%s</span><b>%s</b></div>' % (lab, _e(val)))
         out.append("</div>")
-        if focus:
+        for focus in shown:
             rec = st["entered"].get(focus) or {}
             plan = rec.get("plan") or {}
             orr = plan.get("opening_range") or {}

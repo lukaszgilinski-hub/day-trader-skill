@@ -11,7 +11,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from autotrader import clock, journal, report  # noqa: E402
+from autotrader import clock, journal, pipeline, report  # noqa: E402
 from autotrader.alpaca import Alpaca, AlpacaError, money  # noqa: E402
 from autotrader.engine import Engine  # noqa: E402
 from autotrader.notify import Notifier  # noqa: E402
@@ -64,6 +64,7 @@ class FakeAlpaca:
         self.submitted, self.closed_all, self.cancelled, self.closed = [], 0, 0, []
         self.pos = {}
         self.equity, self.last_equity = 100000.0, 100000.0
+        self.cash = 100000.0
         self.fill_list, self.order_list = [], []
 
     def calendar(self, start, end):
@@ -76,7 +77,7 @@ class FakeAlpaca:
         return [o for o in self.order_list if status == "all" or o.get("status") in ("new", "accepted")]
 
     def account(self):
-        return {"equity": str(self.equity), "last_equity": str(self.last_equity), "cash": "100000", "status": "ACTIVE"}
+        return {"equity": str(self.equity), "last_equity": str(self.last_equity), "cash": str(self.cash), "status": "ACTIVE"}
 
     def most_actives(self, top=100):
         return ["TSLA"]
@@ -219,7 +220,7 @@ class TestSafety(unittest.TestCase):
     def test_config_merge_keeps_autotrader_defaults(self):
         c = merge_config({"autotrader": {"target": "1R"}, "budget": 2000})
         self.assertEqual(c["autotrader"]["target"], "1R")
-        self.assertEqual(c["autotrader"]["max_open_positions"], 1)
+        self.assertEqual(c["autotrader"]["max_open_positions"], 5)
         self.assertEqual(c["budget"], 2000)
 
 
@@ -230,7 +231,8 @@ class TestPipeline(Base):
         self.assertEqual(d.order["order_class"], "bracket")
         self.assertEqual(d.order["stop_loss_stop_price"], "358.32")
         self.assertGreater(float(d.order["take_profit_limit_price"]), 375)  # 2R target
-        self.assertLessEqual(d.risk["max_loss"], 50)
+        self.assertLessEqual(d.risk["max_loss"], 300)
+        self.assertLessEqual(int(d.order["qty"]) * d.limit, 17000)
 
     def test_chase_guard(self):
         d = evaluate("TSLA", 369.0, self.runner, self.s, utc("10:15"))
@@ -254,7 +256,7 @@ class TestPipeline(Base):
     def test_risk_block_propagates(self):
         os.makedirs(os.path.join(self.tmp, "trader", "state"))
         placed = [{"date": DAY, "symbol": s, "side": "buy", "status": "placed", "kind": "entry", "qty": 1,
-                   "max_loss": 10, "at": DAY + "T09:50:00"} for s in ("A", "B", "C")]
+                   "max_loss": 10, "at": DAY + "T09:50:00"} for s in "ABCDEFGH"]
         with open(os.path.join(self.tmp, "trader", "state", "broker.json"), "w") as fh:
             json.dump({"orders": placed}, fh)
         d = evaluate("TSLA", 364.5, self.runner, self.s, utc("10:15"))
@@ -270,6 +272,120 @@ class TestPipeline(Base):
 
 
 class TestEngine(Base):
+    def with_positions(self, fake, n):
+        """An engine that already holds n positions of $17,000 from today."""
+        e = self.engine(fake)
+        e._load(DAY)["carry_checked"] = True
+        for sym in ["AAA", "BBB", "CCC", "DDD", "EEE"][:n]:
+            fake.pos[sym] = {"qty": "170", "avg_entry_price": "100", "cost_basis": "17000"}
+            e.state["entered"][sym] = {"order_id": "z" + sym, "state": "placed"}
+        fake.cash = 100000 - 17000.0 * n
+        return e
+
+    def test_fifth_position_fits_and_sixth_does_not(self):
+        fake = FakeAlpaca()
+        e = self.with_positions(fake, 4)
+        self.day(fake, ["10:16"], e)
+        self.assertEqual([o["symbol"] for o in fake.submitted], ["TSLA"], e.state["skipped"])
+        with open(os.path.join(self.tmp, "trader", "state", "portfolio.json")) as fh:
+            pf = json.load(fh)
+        self.assertEqual((pf["cash"], len(pf["positions"])), (32000.0, 4))
+
+    def test_order_shrinks_to_the_cash_left(self):
+        fake = FakeAlpaca()
+        e = self.with_positions(fake, 4)
+        fake.cash = 16000.0                                # $10,000 of it is the buffer
+        self.day(fake, ["10:16"], e)
+        o = fake.submitted[0]
+        self.assertLessEqual(o["qty"] * o["limit"], 6000)
+
+    def three_hits(self, evaluated):
+        """The scan finds TSLA, BBB, CCC; every one passes the pipeline with a $16,800 order."""
+        real_run, real_eval = self.runner.run, pipeline.evaluate
+
+        def run(name, args, **k):
+            r = real_run(name, args, **k)
+            if name == "scanner" and args[0] == "orb":
+                r.data["hits"] = [{"symbol": s, "bar_index": 8, "pct_over": i + 1} for i, s in enumerate(["TSLA", "BBB", "CCC"])]
+            return r
+
+        def fake_eval(sym, get_price, runner, settings, now, portfolio=None):
+            with open(settings.path(*portfolio.split("/"))) as fh:
+                evaluated.append((sym, json.load(fh)))
+            return pipeline.Decision(sym, True, "PASS", "risk", price=100.0, limit=100.0,
+                                     order={"qty": "168", "stop_loss_stop_price": "98.50", "take_profit_limit_price": "103"},
+                                     plan={"entry": 100, "stop": 98.5, "target": 103}, risk={"max_loss": 252.0})
+        self.runner.run, pipeline.evaluate = run, fake_eval
+        self.addCleanup(setattr, pipeline, "evaluate", real_eval)
+
+    def test_several_orders_in_one_scan_never_spend_cash_twice(self):
+        fake, seen = FakeAlpaca(), []
+        self.three_hits(seen)
+        e, _ = self.day(fake, ["10:16"])
+        self.assertEqual([o["symbol"] for o in fake.submitted], ["TSLA", "BBB", "CCC"], self.logs)
+        # Alpaca's lists still show nothing: the orders sent a moment ago count anyway
+        self.assertEqual([(s, p["cash"], len(p["positions"])) for s, p in seen],
+                         [("TSLA", 100000.0, 0), ("BBB", 83200.0, 1), ("CCC", 66400.0, 2)])
+
+    def test_daily_loss_during_a_scan_stops_it(self):
+        fake, seen = FakeAlpaca(), []
+        self.three_hits(seen)
+        real = fake.submit_bracket
+
+        def crash(*a, **k):
+            fake.equity = 98000.0
+            return real(*a, **k)
+        fake.submit_bracket = crash
+        e, _ = self.day(fake, ["10:16"])
+        self.assertEqual(len(fake.submitted), 1)
+        self.assertIn("limit straty", e.state["halted"])
+
+    def test_scan_stops_at_five_positions(self):
+        fake, seen = FakeAlpaca(), []
+        e = self.with_positions(fake, 4)
+        self.three_hits(seen)
+        self.day(fake, ["10:16"], e)
+        self.assertEqual([o["symbol"] for o in fake.submitted], ["TSLA"])
+
+    def test_scan_stops_at_the_daily_trade_limit(self):
+        self.s.config["max_trades_per_day"] = 2
+        fake, seen = FakeAlpaca(), []
+        self.three_hits(seen)
+        self.day(fake, ["10:16"])
+        self.assertEqual(len(fake.submitted), 2)
+
+    def test_exposure_counts_each_symbol_once(self):
+        fake = FakeAlpaca()
+        e = self.with_positions(fake, 1)
+        e.state["entered"]["BBB"] = {"state": "unknown", "qty": 10, "limit": 50.0}
+        e.state["entered"]["CCC"] = {"state": "rejected", "qty": 10, "limit": 50.0}
+        fake.order_list = [
+            {"symbol": "AAA", "side": "buy", "status": "new", "qty": "200", "filled_qty": "170", "limit_price": "100"},
+            {"symbol": "AAA", "side": "sell", "status": "new", "qty": "170", "limit_price": "110"}]
+        held, cash = e.exposure()
+        self.assertEqual(sorted(held), ["AAA", "BBB"])
+        self.assertEqual(held["AAA"]["qty"], 200)
+        self.assertEqual(cash, 83000 - 30 * 100 - 500)
+
+    def test_price_age_is_measured_at_the_end_of_a_slow_scan(self):
+        fake = FakeAlpaca()
+        e = self.engine(fake)
+        e._load(DAY)
+        now = utc("10:16")
+        e._tick_t0 -= 90                                   # this tick has been running for 90 seconds
+        fake.price_time = (now + datetime.timedelta(seconds=88)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.assertEqual(e.fresh_price("TSLA", {}, e._later(now)), (364.5, "alpaca-iex"))
+
+    def test_live_page_shows_every_open_position(self):
+        from autotrader.live import LivePage
+        fake = FakeAlpaca()
+        e = self.with_positions(fake, 3)
+        e.state["known_positions"] = {"AAA": "170", "BBB": "170", "CCC": "170"}
+        LivePage(self.s)(e, clock.to_ny(utc("10:20")), utc("10:20"))
+        with open(os.path.join(self.tmp, "reports", "live.html"), encoding="utf-8") as fh:
+            page = fh.read()
+        for sym in ("AAA", "BBB", "CCC"):
+            self.assertIn("<h2>%s</h2>" % sym, page)
 
     def test_full_day(self):
         fake = FakeAlpaca()
@@ -344,20 +460,17 @@ class TestEngine(Base):
 
     def test_daily_loss_stops_entries(self):
         fake = FakeAlpaca()
-        fake.equity = 99800.0
+        fake.equity = 98500.0
         e, _ = self.day(fake, ["09:00", "10:16"])
         self.assertEqual(fake.submitted, [])
         self.assertIn("limit", e.state["halted"])
 
     def test_open_position_blocks_new_entry(self):
         fake = FakeAlpaca()
-        fake.pos["AAPL"] = {"qty": "1", "avg_entry_price": "1"}
-        e = self.engine(fake)
-        e.state = None
-        e._load(DAY)["carry_checked"] = True
-        e.state["entered"]["AAPL"] = {"order_id": "z"}
-        e.tick(utc("10:16"))
+        e = self.with_positions(fake, 5)
+        self.day(fake, ["10:16"], e)
         self.assertEqual(fake.submitted, [])
+        self.assertIn("maks. 5 naraz", e.state["entries_status"])
 
     def test_early_close(self):
         fake = FakeAlpaca(session=("09:30", "13:00"))
@@ -446,6 +559,71 @@ class TestReviewFixes(Base):
         self.assertEqual(rec["state"], "placed")
         self.assertEqual(rec["order_id"], "o1")
         self.assertTrue(any("Zlecenie" in t for t, _ in self.n.sent))
+
+    def test_partial_fill_gets_a_moment_to_complete(self):
+        fake = FakeAlpaca()
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        o = fake.submitted[0]
+        o["status"], o["filled_qty"] = "partially_filled", "3"
+        fake.pos["TSLA"] = {"qty": "3", "avg_entry_price": "364.5"}
+        e.tick(utc("10:16") + datetime.timedelta(seconds=20))
+        self.assertEqual((fake.cancelled_orders, fake.closed), ([], []))
+
+    def test_unfilled_entry_gives_back_its_risk_and_trade(self):
+        fake = FakeAlpaca()
+        self.s.config["max_trades_per_day"] = 1
+        e, _ = self.day(fake, ["09:00", "10:16"])
+        self.assertIn("limit", e.state["entries_status"] + str(e.entries_allowed(
+            clock.to_ny(utc("10:30")), clock.at(datetime.date(2026, 10, 19), "09:30"),
+            clock.at(datetime.date(2026, 10, 19), "16:00"))))
+        fake.submitted[0]["status"] = "canceled"
+        self.day(fake, ["10:19"], e)
+        self.assertEqual(e.state["entered"]["TSLA"]["state"], "not_filled")
+        self.assertIsNone(e.entries_allowed(clock.to_ny(utc("10:30")), clock.at(datetime.date(2026, 10, 19), "09:30"),
+                                            clock.at(datetime.date(2026, 10, 19), "16:00")))
+        with open(os.path.join(self.tmp, "trader", "state", "broker.json")) as fh:
+            self.assertEqual(json.load(fh)["orders"][0]["status"], "canceled")
+
+    def test_seen_halt_news_still_blocks(self):
+        real = self.runner.run
+
+        def run(name, args, **k):
+            r = real(name, args, **k)
+            if name == "news":                        # what news.py prints when nothing is new
+                r.code, r.data = 1, {"items": [{"touches": ["TSLA"], "tags": ["halt"], "title": "halted", "new": False}]}
+            return r
+        self.runner.run = run
+        self.assertEqual(evaluate("TSLA", 364.5, self.runner, self.s, utc("10:15")).step, "news")
+
+    def test_files_of_another_trade_are_refused(self):
+        real = self.runner.run
+
+        def run(name, args, **k):
+            r = real(name, args, **k)
+            if name == "budget":                      # someone sized another stock by hand meanwhile
+                p = os.path.join(self.tmp, "trader", "orders.json")
+                with open(p) as fh:
+                    doc = json.load(fh)
+                doc["orders"][0]["symbol"] = "NVDA"
+                with open(p, "w") as fh:
+                    json.dump(doc, fh)
+            return r
+        self.runner.run = run
+        d = evaluate("TSLA", 364.5, self.runner, self.s, utc("10:15"))
+        self.assertEqual((d.ok, d.step), (False, "budget"))
+
+    def test_cut_off_reply_is_a_network_error(self):
+        import http.client
+
+        def broken(*a, **k):
+            raise http.client.IncompleteRead(b"")
+        with self.assertRaises(AlpacaError):
+            Alpaca("PK1", "s", http=broken, sleep=lambda s: None).clock()
+
+    def test_locked_csv_does_not_stop_the_report(self):
+        os.makedirs(os.path.join(self.tmp, "trader", "journal.csv"))      # cannot be opened for writing
+        self.assertEqual(len(journal.merge(os.path.join(self.tmp, "trader", "journal.json"),
+                                           [{"id": "1", "entry_time": "x", "status": "clean"}])), 1)
 
     def test_partial_fill_is_cancelled_and_closed(self):
         fake = FakeAlpaca()

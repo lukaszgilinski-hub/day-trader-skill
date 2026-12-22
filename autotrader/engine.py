@@ -13,6 +13,7 @@ import datetime
 import json
 import os
 import re
+import time
 import traceback
 
 from . import clock, journal, notify, pipeline
@@ -53,6 +54,7 @@ class Engine:
         self.live_fn = live_fn
         self.state = None
         self.last_decisions = []
+        self._tick_t0 = time.monotonic()
 
     # ------------------------------------------------------------ helpers
     def _load(self, day):
@@ -95,13 +97,20 @@ class Engine:
             return "przed oknem wejść (%s ET)" % start.strftime("%H:%M")
         if ny > end:
             return "po oknie wejść (%s ET)" % end.strftime("%H:%M")
-        if sum(1 for v in st["entered"].values() if v.get("order_id") or v.get("state") in ("sending", "unknown")) \
+        if sum(1 for v in st["entered"].values() if v.get("state") != "not_filled" and
+               (v.get("order_id") or v.get("state") in ("sending", "unknown"))) \
                 >= int(c["max_trades_per_day"]):
             return "limit %s trade'ów na dziś" % c["max_trades_per_day"]
         return None
 
     # ------------------------------------------------------------ the tick
+    def _later(self, now_utc):
+        """now_utc plus the time this tick has already taken: a scan with several candidates can take
+        minutes, and a price fetched at its end must be compared with the time at its end."""
+        return now_utc + datetime.timedelta(seconds=time.monotonic() - self._tick_t0)
+
     def tick(self, now_utc):
+        self._tick_t0 = time.monotonic()
         ny = clock.to_ny(now_utc)
         day = ny.date().isoformat()
         st = self._load(day)
@@ -206,8 +215,9 @@ class Engine:
         lines = ["Watchlista: %d spółek z setupami dziennymi%s" % (
             len(hits), (" (np. %s)" % ", ".join(st["watchlist"][:12])) if hits else ""),
             "Do tego %d najaktywniejszych spółek z Alpaki." % a["liquid_top"],
-            "Limity: maks. %s $ straty na trade, %s $ na dzień, %s trade'y."
-            % (c["max_loss_per_trade_usd"], c["max_daily_loss_usd"], c["max_trades_per_day"]),
+            "Limity: maks. %s $ straty na trade, %s $ na dzień, wejść dziennie: %s, pozycji naraz: %s."
+            % (c["max_loss_per_trade_usd"], c["max_daily_loss_usd"], c["max_trades_per_day"],
+               a["max_open_positions"]),
             "Wejścia od %s do %s czasu polskiego, zamknięcie wszystkiego o %s." % (
                 clock.pl(clock.ny_to_utc(clock.at(ny.date(), c["no_entries_before"]))),
                 clock.pl(clock.ny_to_utc(min(clock.at(ny.date(), c["no_entries_after"]),
@@ -273,11 +283,9 @@ class Engine:
         st["entries_status"] = "skan %s ET" % ny.strftime("%H:%M")
         st.save()
 
-        positions = self.a.positions()
-        open_buys = [o for o in self.a.orders("open") if o.get("side") == "buy"]
-        unsure = [k for k, v in st["entered"].items() if v.get("state") in ("sending", "unknown")]
-        if len(positions) + len(open_buys) + len(unsure) >= int(a["max_open_positions"]):
-            st["entries_status"] = "pozycja otwarta (maks. %s naraz)" % a["max_open_positions"]
+        held, _ = self.exposure()
+        if len(held) >= int(a["max_open_positions"]):
+            st["entries_status"] = "otwarte pozycje: %s (maks. %s naraz)" % (len(held), a["max_open_positions"])
             st.save()
             return
         self.s.assert_paper()
@@ -304,21 +312,65 @@ class Engine:
         hits = [h for h in r.data.get("hits") or [] if h.get("symbol") not in st["entered"]]
         # freshest breakout first, then the smallest move over the range (least chasing)
         hits.sort(key=lambda h: (-int(h.get("bar_index") or 0), float(h.get("pct_over") or 99)))
-        decisions = []
+        decisions, sent = [], []
+        flat_t = close_t - datetime.timedelta(minutes=a["flatten_minutes_before_close"])
         for h in hits[: int(a["max_candidates_per_scan"])]:
-            d = pipeline.evaluate(h["symbol"], lambda sym, e: self.fresh_price(sym, e, now_utc),
-                                  self.runner, self.s, now_utc)
+            now = self._later(now_utc)
+            if (now - now_utc).total_seconds() > step * 60:
+                break                                # a slow scan: these breakouts are old by now
+            if sent:                                 # keep watching what was already sent, and the daily loss
+                self.monitor(clock.to_ny(now), open_t, close_t, now)
+                self.guard_orders(clock.to_ny(now), flat_t, now)
+            if self.entries_allowed(clock.to_ny(now), open_t, close_t):
+                break                                # e.g. the last trade of the day was just sent
+            held, cash = self.exposure(sent)
+            if len(held) >= int(a["max_open_positions"]):
+                break
+            pf = self.s.write_portfolio(cash, list(held.values()), _iso(now))
+            d = pipeline.evaluate(h["symbol"], lambda sym, e: self.fresh_price(sym, e, self._later(now_utc)),
+                                  self.runner, self.s, now, portfolio=pf)
             decisions.append(d)
             if d.ok:
-                self.submit(d, ny, now_utc)
-                break
+                now = self._later(now_utc)
+                self.submit(d, clock.to_ny(now), now)
+                sent.append(d.symbol)
         self.last_decisions = decisions
         st["skipped"] = (st["skipped"] + [{"at": ny.strftime("%H:%M"), "symbol": d.symbol, "step": d.step,
                                            "reason": d.reason} for d in decisions if not d.ok])[-60:]
         st["entries_status"] = "skan %s ET: %d przebić, %s" % (
             ny.strftime("%H:%M"), len(hits),
-            "zlecenie wysłane" if any(d.ok for d in decisions) else "brak wejścia")
+            ("wysłane zlecenia: %d" % len(sent)) if sent else "brak wejścia")
         st.save()
+
+    def exposure(self, sent=()):
+        """What the account holds or is about to hold, one item per symbol, and the cash that is free.
+
+        Counts positions, open buy orders, orders whose fate is unknown and the ones in `sent` (placed in
+        this scan: Alpaca's lists can lag behind). Alpaca takes cash only at the fill, so the cost of every
+        buy that is still waiting is subtracted here. -> ({symbol: {"symbol", "qty", "cost"}}, cash)"""
+        entered = self.state["entered"]
+        waiting = {}
+        for o in self.a.orders("open"):              # before positions and cash: a fill in between is
+            if o.get("side") == "buy":               # then counted twice, never missed
+                rec = entered.get(o["symbol"]) or {}
+                qty = float(o.get("qty") or 0) - float(o.get("filled_qty") or 0)
+                waiting[o["symbol"]] = (qty, float(o.get("limit_price") or rec.get("limit") or 0))
+        held = {}
+        for p in self.a.positions():
+            qty = float(p.get("qty") or 0)
+            held[p["symbol"]] = {"symbol": p["symbol"], "qty": qty,
+                                 "cost": abs(float(p.get("cost_basis") or qty * float(p.get("avg_entry_price") or 0)))}
+        for sym, rec in entered.items():             # not in Alpaca's lists (yet): count our own record
+            if sym not in waiting and sym not in held and (
+                    rec.get("state") in ("sending", "unknown") or (sym in sent and rec.get("state") == "placed")):
+                waiting[sym] = (float(rec.get("qty") or 0), float(rec.get("limit") or 0))
+        cash = float(self.a.account().get("cash") or 0)
+        for sym, (qty, limit) in waiting.items():
+            cash -= qty * limit
+            x = held.setdefault(sym, {"symbol": sym, "qty": 0.0, "cost": 0.0})
+            x["qty"] += qty
+            x["cost"] += qty * limit
+        return held, cash
 
     def fresh_price(self, sym, entry, now_utc):
         """Alpaca's latest IEX trade if it is fresh, else Yahoo's forming bar from trader-entry if that is
@@ -430,23 +482,37 @@ class Engine:
                 rec["state"] = "not_placed"       # Alpaca never had it
                 st.save()
 
+    def _broker_doc(self):
+        path = self.s.path("trader", "state", "broker.json")
+        if not os.path.exists(path):
+            return path, {"orders": []}
+        with open(path, encoding="utf-8") as fh:
+            return path, json.load(fh)
+
+    @staticmethod
+    def _save_json(path, doc):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2)
+        os.replace(tmp, path)
+
+    def _broker_not_filled(self, order_id):
+        path, doc = self._broker_doc()
+        for x in doc.get("orders") or []:
+            if x.get("broker_order_id") == order_id:
+                x["status"] = "canceled"
+        self._save_json(path, doc)
+
     def _record_broker(self, sym, rec, now_utc, day):
         """Append to trader/state/broker.json so trader-risk counts today's trades and risk."""
-        path = self.s.path("trader", "state", "broker.json")
-        doc = {"orders": []}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as fh:
-                doc = json.load(fh)
+        path, doc = self._broker_doc()
         doc.setdefault("orders", []).append({
             "at": clock.to_ny(now_utc).strftime("%Y-%m-%dT%H:%M:%S"), "date": day, "symbol": sym, "side": "buy",
             "status": "placed", "kind": "entry", "qty": rec["qty"], "max_loss": rec["max_loss"],
             "stop": rec["plan"]["stop"], "broker_order_id": rec["order_id"], "by": "autotrader",
             "plain": "auto (paper): buy %s %s bracket" % (rec["qty"], sym)})
-        tmp = path + ".tmp"
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, indent=2)
-        os.replace(tmp, path)
+        self._save_json(path, doc)
 
     def flatten(self, ny, flat_t, close_t, now_utc):
         """From flat_t to the close: cancel everything and close every position; while a position is
@@ -516,6 +582,9 @@ class Engine:
                 rec["entry_cancelled"] = True
                 self.n.send("⌛ Anulowane wejście: %s" % sym, ["Limit %s $ nie wypełnił się w %s s." % (
                     rec.get("limit"), a["entry_timeout_sec"])], notify.GREY)
+            elif status in ("canceled", "expired", "rejected") and not filled:
+                rec["done"], rec["state"] = status, "not_filled"
+                self._broker_not_filled(rec["order_id"])     # no shares: gives back its risk and its trade
             elif status in ("canceled", "expired", "rejected") or (status == "filled" and rec.get("seen_position")):
                 rec["done"] = status
             return
@@ -525,6 +594,8 @@ class Engine:
         # Policy: cancel the rest of the entry and close what filled. Rare with small limit orders.
         if status == "partially_filled" or (status in ("canceled", "expired") and filled > 0):
             if status == "partially_filled":
+                if sub is not None and (now_utc - sub).total_seconds() < float(a["partial_fill_grace_sec"]):
+                    return                         # still filling
                 self.a.cancel_order(o["id"])
             self.a.close_position(sym)
             rec["done"] = "częściowe wypełnienie (%g szt.): zamknięte" % filled

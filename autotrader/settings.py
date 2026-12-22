@@ -10,13 +10,13 @@ DATA_URL = "https://data.alpaca.markets"
 # Defaults for the "autotrader" section of trader/config.json.
 AUTOTRADER_DEFAULTS = {
     "enabled": True,
-    "max_open_positions": 1,
+    "max_open_positions": 5,
     "scan_every_min": 5,
     "scan_delay_sec": 40,           # wait after a 5-minute bar closes before scanning
     "premarket_at": "09:00",        # New York time
     "liquid_top": 100,              # Alpaca most-actives added to the watchlist
     "min_price": 5.0,
-    "max_candidates_per_scan": 3,
+    "max_candidates_per_scan": 5,
     "max_confirm": 40,
     "max_trigger_age_min": 10,      # only fresh breakouts
     "stop_rule": "or-mid",
@@ -24,6 +24,7 @@ AUTOTRADER_DEFAULTS = {
     "max_chase_r": 0.25,            # skip if the price ran more than this many R past the entry
     "entry_buffer_r": 0.05,         # buy limit = live price + this many R (capped at max_chase_r)
     "entry_timeout_sec": 120,       # cancel an entry that has not filled by then
+    "partial_fill_grace_sec": 45,   # a larger order may need a moment to fill completely
     "max_price_age_sec": 60,        # a broker price older than this is not used
     "min_avg_r": 0.0,               # time machine: average R (expectancy) must be ABOVE this
     "require_edge": False,          # also demand P(target first) > P(stop first) (strict at 2R)
@@ -39,15 +40,17 @@ AUTOTRADER_DEFAULTS = {
 }
 
 CONFIG_DEFAULTS = {
-    "budget": 5000,
+    # for a $100,000 paper account: 5 positions x $17,000 leave more than the 10% cash buffer,
+    # and 5 full losses of $300 make the daily limit
+    "budget": 100000,
     "cash_buffer_pct": 10,
-    "max_position_pct": 75,
-    "max_order_usd": 4000,
+    "max_position_pct": 20,
+    "max_order_usd": 17000,
     "min_order_usd": 5,
-    "max_loss_per_trade_usd": 50,
-    "max_daily_loss_usd": 150,
-    "max_trades_per_day": 3,
-    "max_orders_per_day": 10,
+    "max_loss_per_trade_usd": 300,
+    "max_daily_loss_usd": 1500,
+    "max_trades_per_day": 8,
+    "max_orders_per_day": 20,
     "min_reward_risk": 1.0,
     "require_stop": True,
     "no_entries_before": "09:45",
@@ -152,6 +155,7 @@ class Settings:
         return cls(root, env, merge_config(user))
 
     EFFECTIVE = "trader/state/effective-config.json"
+    PORTFOLIO = "trader/state/portfolio.json"
 
     def write_effective(self):
         """The merged config (file + defaults) for the skills: they read --config, so the engine and
@@ -163,6 +167,20 @@ class Settings:
             json.dump(self.config, fh, indent=2, ensure_ascii=False)
         os.replace(tmp, path)
         return self.EFFECTIVE
+
+    def write_portfolio(self, cash, positions, as_of):
+        """The account as trader-budget and trader-risk read it (--portfolio): free cash and what it
+        already holds. positions: [{"symbol", "qty", "cost"}]. -> path relative to the project root."""
+        path = self.path(*self.PORTFOLIO.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        doc = {"as_of": as_of, "cash": round(cash, 2),
+               "positions": [{"symbol": p["symbol"], "shares": p["qty"],
+                              "lots": [{"shares": p["qty"], "cost": round(p["cost"], 2)}]} for p in positions]}
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2)
+        os.replace(tmp, path)
+        return self.PORTFOLIO
 
     def assert_paper(self):
         """Refuse anything that is not the paper account. Raised before any order."""

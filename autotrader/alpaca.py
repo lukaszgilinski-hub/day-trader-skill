@@ -1,5 +1,6 @@
 """Alpaca REST client (paper only), standard library. The HTTP function is injectable for tests."""
 
+import http.client
 import json
 import ssl
 import time
@@ -61,7 +62,7 @@ class Alpaca:
         for attempt in range(self.retries + 1):
             try:
                 status, data = self.http(method, url, self.headers, body)
-            except OSError as e:          # network: retry reads; never blindly retry an order POST
+            except (OSError, http.client.HTTPException) as e:   # network: retry reads; never blindly retry an order POST
                 last = AlpacaError("network", str(e))
                 if method == "POST":
                     raise last

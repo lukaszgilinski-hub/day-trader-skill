@@ -70,22 +70,29 @@ class PriceError(Exception):
     pass
 
 
+# the skills hand over through files in trader/; using them by hand while the bot runs can replace one
+OTHER_SYMBOL = "%s dotyczy innej transakcji (%s): ktoś użył skilli ręcznie w tym samym czasie"
+
+
 def entry_limit(price, entry, rps, max_chase_r, buffer_r):
     """The buy limit: a little above the live price, never above entry + max_chase_r * R, never below the price."""
     cap = entry + max_chase_r * rps
     return round(max(price, min(price + buffer_r * rps, cap)), 2)
 
 
-def evaluate(symbol, get_price, runner, settings, now_utc):
+def evaluate(symbol, get_price, runner, settings, now_utc, portfolio=None):
     """-> Decision.
 
     get_price(symbol, entry_json) -> (price, source): a FRESH price right now (raise PriceError
-    if there is none). A plain number is accepted too (tests)."""
+    if there is none). A plain number is accepted too (tests).
+    portfolio: path of the account file (Settings.write_portfolio), so that sizing and risk count the cash
+    and the positions already taken; None = a fresh account with the whole budget."""
     a = settings.auto
     cfg = settings.config
     sym = symbol.upper()
     warns = []
     conf = ["--config", settings.write_effective()]
+    acct = ["--portfolio", portfolio] if portfolio else []
 
     # 1. entry: a fresh, completed-bar close above the opening range
     r = runner.run("entry", ["check", sym, "--json", "--write", "trader/entry.json"] + conf)
@@ -108,9 +115,11 @@ def evaluate(symbol, get_price, runner, settings, now_utc):
     else:
         nargs += ["--no-sec"]
     n = runner.run("news", nargs)
-    if n.code != 0 or not isinstance(n.data, dict):
+    if n.code not in (0, 1) or not isinstance(n.data, dict):      # 1 = nothing NEW; the items are still listed
         warns.append("news unavailable: %s" % n.error)
     else:
+        if n.data.get("notes") and not n.data.get("items"):
+            warns.append("news: %s" % "; ".join(str(x) for x in n.data["notes"][:2]))
         blockers = news_blockers(n.data.get("items"), sym, a["news_block_tags"], a["news_block_8k_items"])
         if blockers:
             return Decision(sym, False, "news: " + "; ".join(blockers[:2]), "news", entry=e)
@@ -127,6 +136,8 @@ def evaluate(symbol, get_price, runner, settings, now_utc):
     plan = x.data
     if x.code != 0 or not isinstance(plan, dict):
         return Decision(sym, False, x.error, "exit", entry=e)
+    if str(plan.get("symbol") or "").upper() != sym:
+        return Decision(sym, False, OTHER_SYMBOL % ("plan.json", plan.get("symbol")), "exit", entry=e)
 
     # 4. chase guard against the live price
     entry, stop, target, rps = plan["entry"], plan["stop"], plan["target"], plan["risk_per_share"]
@@ -145,6 +156,9 @@ def evaluate(symbol, get_price, runner, settings, now_utc):
     sim = t.data
     if t.code != 0 or not isinstance(sim, dict) or "mc" not in sim:
         return Decision(sym, False, t.error, "timemachine", entry=e, plan=plan)
+    simulated = (sim.get("plan") or {}).get("symbol")
+    if str(simulated or "").upper() != sym:
+        return Decision(sym, False, OTHER_SYMBOL % ("plan.json", simulated), "timemachine", entry=e, plan=plan)
     mc = sim["mc"]
     if mc.get("avg_R", -1) <= a["min_avg_r"]:
         return Decision(sym, False, "time machine: average R %.3f is not above %.2f" % (mc.get("avg_R", 0), a["min_avg_r"]),
@@ -159,7 +173,7 @@ def evaluate(symbol, get_price, runner, settings, now_utc):
         return Decision(sym, False, "limit %.2f is too close to the target %.2f" % (limit, target), "chase",
                         entry=e, plan=plan, sim=sim)
     write_prices(settings.path("trader", "prices.json"), sym, limit, now_utc)
-    b = runner.run("budget", ["--write", "trader/orders.json", "--json"] + conf)
+    b = runner.run("budget", ["--write", "trader/orders.json", "--json"] + conf + acct)
     if b.code != 0:
         return Decision(sym, False, b.error, "budget", entry=e, plan=plan, sim=sim)
     with open(settings.path("trader", "orders.json"), encoding="utf-8") as fh:
@@ -167,9 +181,13 @@ def evaluate(symbol, get_price, runner, settings, now_utc):
     if len(orders) != 1:
         return Decision(sym, False, "budget wrote %d orders" % len(orders), "budget", entry=e, plan=plan, sim=sim)
     order = orders[0]
+    if str(order.get("symbol") or "").upper() != sym or \
+            abs(float(order.get("stop_loss_stop_price") or 0) - float(stop)) > 0.011:
+        return Decision(sym, False, OTHER_SYMBOL % ("orders.json", order.get("symbol")), "budget",
+                        entry=e, plan=plan, sim=sim)
 
     # 7. risk: PASS or nothing
-    k = runner.run("risk", ["--json"] + conf)
+    k = runner.run("risk", ["--json"] + conf + acct)
     res = (k.data or {}).get("results") or []
     if not res:
         return Decision(sym, False, k.error, "risk", entry=e, plan=plan, sim=sim, order=order)

@@ -115,10 +115,13 @@ def merge(path, trades):
     os.replace(tmp, path)
     cols = ["entry_time", "symbol", "qty", "entry", "exit", "exit_time", "pnl", "r", "exit_reason", "status",
             "stop", "target", "id"]
-    with open(os.path.splitext(path)[0] + ".csv", "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
-        w.writeheader()
-        w.writerows(allt)
+    try:
+        with open(os.path.splitext(path)[0] + ".csv", "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(allt)
+    except OSError:
+        pass            # open in Excel (Windows locks it): the next report writes it from journal.json
     return allt
 
 

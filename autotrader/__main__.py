@@ -104,8 +104,11 @@ def cmd_check(root, log):
     log("Skille: %s" % ("OK" if r.code == 0 else "BŁĄD " + r.error))
     ok = ok and r.code == 0
     cfg = s.config
-    log("Limity: %s $ na trade, %s $ na dzień, %s trade'y, wejścia %s-%s ET, paper=%s" % (
-        cfg["max_loss_per_trade_usd"], cfg["max_daily_loss_usd"], cfg["max_trades_per_day"],
+    if not (s.env.get("SEC_USER_AGENT") or cfg.get("sec_user_agent")):
+        log("Uwaga: brak SEC_USER_AGENT w .env, więc komunikaty 8-K (bankructwo, delisting) nie są sprawdzane. "
+            "Nagłówki newsów działają.")
+    log("Limity: %s $ na trade, %s $ na dzień, wejść dziennie: %s, pozycji naraz: %s, godziny %s-%s ET, paper=%s" % (
+        cfg["max_loss_per_trade_usd"], cfg["max_daily_loss_usd"], cfg["max_trades_per_day"], s.auto["max_open_positions"],
         cfg["no_entries_before"], cfg["no_entries_after"], cfg["paper"]))
     log("WSZYSTKO OK" if ok else "SĄ PROBLEMY (patrz wyżej)")
     return 0 if ok else 1
@@ -127,6 +130,13 @@ def cmd_run(root, log):
         return 2
 
 
+def keep_awake(on):
+    """Windows: no idle sleep while the bot runs (closing the lid or the power button still can)."""
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+
+
 def _run(root, log):
     try:
         e, page = make_engine(root, log)
@@ -135,9 +145,14 @@ def _run(root, log):
         return 1
     log(page.start())
     log("Automat wystartował (konto paper). Ctrl+C zatrzymuje.")
+    keep_awake(True)
     try:
         while True:
-            status = e.tick(clock.utcnow())
+            try:
+                status = e.tick(clock.utcnow())
+            except Exception as err:  # noqa: BLE001 - open positions need the loop to go on
+                log("BŁĄD w pętli, próbuję dalej: %r" % err)
+                status = "error"
             if status == "closed":
                 log("Dziś nie ma sesji na NYSE. Koniec.")
                 return 0
@@ -150,6 +165,7 @@ def _run(root, log):
             "python -m autotrader close-all zamyka wszystko.")
         return 130
     finally:
+        keep_awake(False)
         page.stop()
 
 
@@ -183,6 +199,7 @@ def cmd_status(root, log):
 
 def cmd_close_all(root, log):
     s, a, n = build(root, log)
+    cmd_stop(root, log, True)            # otherwise a running bot would buy again at the next scan
     a.cancel_all()
     pos = a.positions()
     failed = a.close_all() if pos else []
